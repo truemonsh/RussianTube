@@ -7,9 +7,9 @@ on:
 
 jobs:
   build:
-    # The layout gate previously passed on the arm64 macOS 26 image.
-    runs-on: macos-26
-    timeout-minutes: 45
+    # Hosted ARM was unavailable; Intel passed a separate simulator UI smoke on this Xcode generation.
+    runs-on: macos-26-intel
+    timeout-minutes: 50
     steps:
       - name: Create iOS project
         run: |
@@ -371,7 +371,7 @@ jobs:
           SWIFT
 
       - name: Install XcodeGen
-        timeout-minutes: 8
+        timeout-minutes: 12
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
@@ -433,7 +433,7 @@ jobs:
           python3 rt-ci/run-bounded.py 960 \
             xcodebuild test -project RussianTube.xcodeproj -scheme RussianTube \
               -destination "platform=iOS Simulator,id=$SIM_ID" -destination-timeout 60 \
-              -parallel-testing-enabled NO -derivedDataPath build-sim \
+              -parallel-testing-enabled NO -derivedDataPath "$RUNNER_TEMP/russiantube-test" \
               -resultBundlePath "$PWD/rt-ci/RussianTube.xcresult" \
               2>&1 | tee rt-ci/ui-tests.log
 
