@@ -3,7 +3,7 @@ name: Build RussianTube IPA
 on:
   workflow_dispatch:
   push:
-    branches: [main, test/ios-viewport-captions]
+    branches: [main, test/ios-viewport-captions, dot/russiantube-player-fix]
 
 jobs:
   build:
@@ -11,7 +11,7 @@ jobs:
     steps:
       - name: Create iOS project
         run: |
-          mkdir -p RussianTube
+          mkdir -p RussianTube RussianTubeUITests
           cat > project.yml <<'YAML'
           name: RussianTube
           options:
@@ -33,6 +33,23 @@ jobs:
                   INFOPLIST_KEY_CFBundleDisplayName: RussianTube
                   GENERATE_INFOPLIST_FILE: YES
                   INFOPLIST_KEY_UILaunchScreen_Generation: YES
+            RussianTubeUITests:
+              type: bundle.ui-testing
+              platform: iOS
+              sources: [RussianTubeUITests]
+              dependencies:
+                - target: RussianTube
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+          schemes:
+            RussianTube:
+              build:
+                targets:
+                  RussianTube: all
+              test:
+                targets:
+                  - RussianTubeUITests
           YAML
 
           cat > RussianTube/RussianTubeApp.swift <<'SWIFT'
@@ -54,24 +71,64 @@ jobs:
           import WebKit
 
           struct ContentView: View {
+              @State private var showSearch = false
+              @State private var query = ""
+              @State private var searchRequest: SearchRequest?
+
               var body: some View {
-                  YouTubeBrowser()
-                      .ignoresSafeArea()
+                  VStack(spacing: 0) {
+                      HStack {
+                          Spacer()
+                          Button {
+                              showSearch = true
+                          } label: {
+                              Label("Поиск", systemImage: "magnifyingglass")
+                                  .padding(.horizontal, 12)
+                                  .frame(minHeight: 44)
+                          }
+                          .accessibilityIdentifier("youtube-search")
+                      }
                       .background(Color.black)
-                      .statusBarHidden(true)
+
+                      YouTubeBrowser(searchRequest: searchRequest)
+                  }
+                  .background(Color.black.ignoresSafeArea())
+                  .alert("Поиск на YouTube", isPresented: $showSearch) {
+                      TextField("Название видео", text: $query)
+                      Button("Найти") {
+                          let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                          if !value.isEmpty {
+                              searchRequest = SearchRequest(query: value)
+                          }
+                      }
+                      Button("Отмена", role: .cancel) {}
+                  }
               }
           }
 
+          struct SearchRequest {
+              let query: String
+              let id = UUID()
+          }
+
           struct YouTubeBrowser: UIViewRepresentable {
+              let searchRequest: SearchRequest?
+
+              final class Coordinator {
+                  var lastSearchID: UUID?
+              }
+
+              func makeCoordinator() -> Coordinator { Coordinator() }
+
               func makeUIView(context: Context) -> WKWebView {
                   let configuration = WKWebViewConfiguration()
-                  // Keep playback in the web player so its caption overlay can remain visible.
                   configuration.allowsInlineMediaPlayback = true
                   configuration.preferences.isElementFullscreenEnabled = true
-                  configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+                  configuration.defaultWebpagePreferences.preferredContentMode = .mobile
+
                   let inlinePlayback = WKUserScript(source: """
                   (() => {
-                      if (location.hostname !== 'www.youtube.com') return;
+                      if (!['www.youtube.com', 'm.youtube.com'].includes(location.hostname)) return;
                       const allowInline = (root) => {
                           if (root instanceof HTMLVideoElement) root.playsInline = true;
                           root.querySelectorAll?.('video').forEach(video => video.playsInline = true);
@@ -83,25 +140,82 @@ jobs:
                   })();
                   """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
                   configuration.userContentController.addUserScript(inlinePlayback)
-                  configuration.mediaTypesRequiringUserActionForPlayback = []
 
                   let webView = WKWebView(frame: .zero, configuration: configuration)
                   webView.isOpaque = false
                   webView.backgroundColor = .black
                   webView.scrollView.backgroundColor = .black
-                  webView.scrollView.contentInsetAdjustmentBehavior = .never
                   webView.allowsBackForwardNavigationGestures = true
-                  webView.allowsLinkPreview = true
 
-                  if let url = URL(string: "https://www.youtube.com") {
-                      var request = URLRequest(url: url)
-                      request.setValue("ru-RU,ru;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
-                      webView.load(request)
+                  if ProcessInfo.processInfo.arguments.contains("--ui-test-offline") {
+                      webView.loadHTMLString("""
+                      <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+                      <body><h1>RussianTube UI fixture</h1></body>
+                      """, baseURL: nil)
+                  } else {
+                      Self.load(path: "/", query: nil, in: webView)
                   }
                   return webView
               }
 
-              func updateUIView(_ uiView: WKWebView, context: Context) {}
+              func updateUIView(_ webView: WKWebView, context: Context) {
+                  guard let searchRequest,
+                        context.coordinator.lastSearchID != searchRequest.id else { return }
+                  context.coordinator.lastSearchID = searchRequest.id
+                  Self.load(path: "/results", query: searchRequest.query, in: webView)
+              }
+
+              private static func load(path: String, query: String?, in webView: WKWebView) {
+                  var components = URLComponents()
+                  components.scheme = "https"
+                  components.host = "m.youtube.com"
+                  components.path = path
+                  components.queryItems = [URLQueryItem(name: "hl", value: "ru")]
+                  if let query {
+                      components.queryItems?.append(URLQueryItem(name: "search_query", value: query))
+                  }
+                  guard let url = components.url else { return }
+                  var request = URLRequest(url: url)
+                  request.setValue("ru-RU,ru;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+                  webView.load(request)
+              }
+          }
+          SWIFT
+
+          cat > RussianTubeUITests/SearchLayoutTests.swift <<'SWIFT'
+          import XCTest
+
+          final class SearchLayoutTests: XCTestCase {
+              override func tearDown() {
+                  XCUIDevice.shared.orientation = .portrait
+                  super.tearDown()
+              }
+
+              func testSearchIsVisibleInPortraitAndLandscape() {
+                  continueAfterFailure = false
+                  XCUIDevice.shared.orientation = .portrait
+                  let app = XCUIApplication()
+                  app.launchArguments = ["--ui-test-offline"]
+                  app.launch()
+                  assertSearchCanOpen(in: app)
+                  XCUIDevice.shared.orientation = .landscapeLeft
+                  let rotated = NSPredicate { _, _ in app.frame.width > app.frame.height }
+                  let rotation = expectation(for: rotated, evaluatedWith: app)
+                  wait(for: [rotation], timeout: 10)
+                  assertSearchCanOpen(in: app)
+              }
+
+              private func assertSearchCanOpen(in app: XCUIApplication) {
+                  let button = app.buttons["youtube-search"]
+                  XCTAssertTrue(button.waitForExistence(timeout: 10))
+                  XCTAssertTrue(button.isHittable)
+                  XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+                  button.tap()
+                  let search = app.alerts["Поиск на YouTube"]
+                  XCTAssertTrue(search.waitForExistence(timeout: 5))
+                  XCTAssertTrue(search.textFields.firstMatch.exists)
+                  search.buttons["Отмена"].tap()
+              }
           }
           SWIFT
 
@@ -110,6 +224,26 @@ jobs:
 
       - name: Generate project
         run: xcodegen generate
+
+      - name: Verify search on iPhone simulator
+        run: |
+          set -o pipefail
+          xcrun simctl list devices available -j > "${RUNNER_TEMP}/rt-simulators.json"
+          SIM_ID=$(python3 - "${RUNNER_TEMP}/rt-simulators.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              runtimes = json.load(f)["devices"]
+          phones = [d for devices in runtimes.values() for d in devices
+                    if d["name"].startswith("iPhone") and d.get("isAvailable")]
+          if not phones:
+              raise SystemExit("No iPhone simulator installed")
+          preferred = next((d for d in phones if d["name"] == "iPhone 17 Pro Max"), phones[-1])
+          print(preferred["udid"])
+          PY
+          )
+          xcodebuild test -project RussianTube.xcodeproj -scheme RussianTube \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -parallel-testing-enabled NO -derivedDataPath build-sim
 
       - name: Build unsigned app
         run: |
