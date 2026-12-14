@@ -11,7 +11,7 @@ jobs:
     steps:
       - name: Create iOS project
         run: |
-          mkdir -p RussianTube .github
+          mkdir -p RussianTube
           cat > project.yml <<'YAML'
           name: RussianTube
           options:
@@ -54,28 +54,36 @@ jobs:
 
           struct ContentView: View {
               var body: some View {
-                  YouTubeWebView()
+                  YouTubeBrowser()
                       .ignoresSafeArea()
                       .background(Color.black)
+                      .statusBarHidden(true)
               }
           }
 
-          struct YouTubeWebView: UIViewRepresentable {
+          struct YouTubeBrowser: UIViewRepresentable {
               func makeUIView(context: Context) -> WKWebView {
-                  let config = WKWebViewConfiguration()
-                  config.allowsInlineMediaPlayback = true
-                  config.mediaTypesRequiringUserActionForPlayback = []
-                  let webView = WKWebView(frame: .zero, configuration: config)
+                  let configuration = WKWebViewConfiguration()
+                  // Let iOS/WebKit use its native fullscreen video presentation.
+                  configuration.allowsInlineMediaPlayback = false
+                  configuration.mediaTypesRequiringUserActionForPlayback = []
+
+                  let webView = WKWebView(frame: .zero, configuration: configuration)
                   webView.isOpaque = false
                   webView.backgroundColor = .black
                   webView.scrollView.backgroundColor = .black
+                  webView.scrollView.contentInsetAdjustmentBehavior = .never
                   webView.allowsBackForwardNavigationGestures = true
+                  webView.allowsLinkPreview = true
 
-                  // Request YouTube's desktop website.
+                  // Request desktop layout, similar to Safari's "Request Desktop Website".
+                  webView.configuration.defaultWebpagePreferences.preferredContentMode = .desktop
                   webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 
                   if let url = URL(string: "https://www.youtube.com") {
-                      webView.load(URLRequest(url: url))
+                      var request = URLRequest(url: url)
+                      request.setValue("ru-RU,ru;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+                      webView.load(request)
                   }
                   return webView
               }
