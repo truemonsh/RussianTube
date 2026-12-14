@@ -67,17 +67,28 @@ jobs:
           SWIFT
 
           cat > RussianTube/ContentView.swift <<'SWIFT'
+          import SafariServices
           import SwiftUI
           import WebKit
 
           struct ContentView: View {
               @State private var showSearch = false
+              @State private var showCaptions = false
+              @State private var currentWatchURL: URL?
               @State private var query = ""
               @State private var searchRequest: SearchRequest?
 
               var body: some View {
                   VStack(spacing: 0) {
                       HStack {
+                          Button {
+                              showCaptions = true
+                          } label: {
+                              Label("Субтитры", systemImage: "captions.bubble")
+                                  .padding(.horizontal, 12)
+                                  .frame(minHeight: 44)
+                          }
+                          .accessibilityIdentifier("youtube-captions")
                           Spacer()
                           Button {
                               showSearch = true
@@ -90,9 +101,12 @@ jobs:
                       }
                       .background(Color.black)
 
-                      YouTubeBrowser(searchRequest: searchRequest)
+                      YouTubeBrowser(searchRequest: searchRequest) { currentWatchURL = $0 }
                   }
                   .background(Color.black.ignoresSafeArea())
+                  .sheet(isPresented: $showCaptions) {
+                      CaptionsHelp(watchURL: currentWatchURL)
+                  }
                   .alert("Поиск на YouTube", isPresented: $showSearch) {
                       TextField("Название видео", text: $query)
                       Button("Найти") {
@@ -106,6 +120,61 @@ jobs:
               }
           }
 
+          struct CaptionsHelp: View {
+              let watchURL: URL?
+              @Environment(\.dismiss) private var dismiss
+              @State private var showBrowser = false
+
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(alignment: .leading, spacing: 16) {
+                              Text("В плеере YouTube: ⚙ → Субтитры → Автоперевод → Русский.")
+                                  .accessibilityIdentifier("captions-steps")
+                              Text("Если пункта «Автоперевод» нет, попробуй открыть тот же ролик на сайте YouTube. YouTube может не показывать перевод для некоторых видео.")
+                                  .foregroundStyle(.secondary)
+                              if let watchURL {
+                                  Button {
+                                      showBrowser = true
+                                  } label: {
+                                      Label("Открыть этот ролик в браузере", systemImage: "safari")
+                                  }
+                                  .buttonStyle(.borderedProminent)
+                                  .accessibilityIdentifier("captions-open-video")
+                                  .sheet(isPresented: $showBrowser) {
+                                      SafariPlayer(url: watchURL)
+                                          .ignoresSafeArea()
+                                          .accessibilityIdentifier("captions-browser")
+                                  }
+                              } else {
+                                  Text("Сначала открой видео.")
+                                      .accessibilityIdentifier("captions-select-video")
+                              }
+                          }
+                          .frame(maxWidth: .infinity, alignment: .leading)
+                          .padding()
+                      }
+                      .navigationTitle("Субтитры YouTube")
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) {
+                              Button("Закрыть") { dismiss() }
+                                  .accessibilityIdentifier("captions-close")
+                          }
+                      }
+                  }
+              }
+          }
+
+          struct SafariPlayer: UIViewControllerRepresentable {
+              let url: URL
+
+              func makeUIViewController(context: Context) -> SFSafariViewController {
+                  SFSafariViewController(url: url)
+              }
+
+              func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+          }
+
           struct SearchRequest {
               let query: String
               let id = UUID()
@@ -113,12 +182,31 @@ jobs:
 
           struct YouTubeBrowser: UIViewRepresentable {
               let searchRequest: SearchRequest?
+              let onWatchURLChange: (URL?) -> Void
 
-              final class Coordinator {
+              final class Coordinator: NSObject, WKNavigationDelegate {
                   var lastSearchID: UUID?
+                  var urlObservation: NSKeyValueObservation?
+                  var onWatchURLChange: (URL?) -> Void
+                  private let isOffline = ProcessInfo.processInfo.arguments.contains("--ui-test-offline")
+
+                  init(onWatchURLChange: @escaping (URL?) -> Void) {
+                      self.onWatchURLChange = onWatchURLChange
+                  }
+
+                  func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                               decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                      guard isOffline, let url = action.request.url,
+                            let watchURL = YouTubeBrowser.canonicalWatchURL(url) else {
+                          decisionHandler(.allow)
+                          return
+                      }
+                      onWatchURLChange(watchURL)
+                      decisionHandler(.cancel)
+                  }
               }
 
-              func makeCoordinator() -> Coordinator { Coordinator() }
+              func makeCoordinator() -> Coordinator { Coordinator(onWatchURLChange: onWatchURLChange) }
 
               func makeUIView(context: Context) -> WKWebView {
                   let configuration = WKWebViewConfiguration()
@@ -126,31 +214,25 @@ jobs:
                   configuration.preferences.isElementFullscreenEnabled = true
                   configuration.defaultWebpagePreferences.preferredContentMode = .mobile
 
-                  let inlinePlayback = WKUserScript(source: """
-                  (() => {
-                      if (!['www.youtube.com', 'm.youtube.com'].includes(location.hostname)) return;
-                      const allowInline = (root) => {
-                          if (root instanceof HTMLVideoElement) root.playsInline = true;
-                          root.querySelectorAll?.('video').forEach(video => video.playsInline = true);
-                      };
-                      new MutationObserver(records => records.forEach(record =>
-                          record.addedNodes.forEach(allowInline)
-                      )).observe(document, { childList: true, subtree: true });
-                      allowInline(document);
-                  })();
-                  """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
-                  configuration.userContentController.addUserScript(inlinePlayback)
-
                   let webView = WKWebView(frame: .zero, configuration: configuration)
                   webView.isOpaque = false
                   webView.backgroundColor = .black
                   webView.scrollView.backgroundColor = .black
                   webView.allowsBackForwardNavigationGestures = true
+                  webView.navigationDelegate = context.coordinator
+                  context.coordinator.urlObservation = webView.observe(\.url, options: [.new]) { [weak coordinator = context.coordinator] view, _ in
+                      let watchURL = view.url.flatMap(Self.canonicalWatchURL)
+                      DispatchQueue.main.async {
+                          coordinator?.onWatchURLChange(watchURL)
+                      }
+                  }
 
                   if ProcessInfo.processInfo.arguments.contains("--ui-test-offline") {
                       webView.loadHTMLString("""
                       <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
-                      <body><h1>RussianTube UI fixture</h1></body>
+                      <body><h1>RussianTube UI fixture</h1>
+                      <a href="https://m.youtube.com/watch?v=Gvhu1lX0UDw&amp;list=unrelated">Открыть тестовое видео</a>
+                      </body>
                       """, baseURL: nil)
                   } else {
                       Self.load(path: "/", query: nil, in: webView)
@@ -159,10 +241,34 @@ jobs:
               }
 
               func updateUIView(_ webView: WKWebView, context: Context) {
+                  context.coordinator.onWatchURLChange = onWatchURLChange
                   guard let searchRequest,
                         context.coordinator.lastSearchID != searchRequest.id else { return }
                   context.coordinator.lastSearchID = searchRequest.id
                   Self.load(path: "/results", query: searchRequest.query, in: webView)
+              }
+
+              private static func canonicalWatchURL(_ url: URL) -> URL? {
+                  guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                        parts.scheme == "https",
+                        let host = parts.host?.lowercased(),
+                        ["www.youtube.com", "m.youtube.com", "youtube.com", "youtu.be"].contains(host) else { return nil }
+                  let candidate: String?
+                  if host == "youtu.be" {
+                      candidate = parts.path.split(separator: "/").count == 1
+                          ? parts.path.split(separator: "/").first.map(String.init) : nil
+                  } else if parts.path == "/watch" {
+                      candidate = parts.queryItems?.first(where: { $0.name == "v" })?.value
+                  } else {
+                      candidate = nil
+                  }
+                  guard let videoID = candidate, videoID.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil else { return nil }
+                  var canonical = URLComponents()
+                  canonical.scheme = "https"
+                  canonical.host = "www.youtube.com"
+                  canonical.path = "/watch"
+                  canonical.queryItems = [URLQueryItem(name: "v", value: videoID)]
+                  return canonical.url
               }
 
               private static func load(path: String, query: String?, in webView: WKWebView) {
@@ -205,11 +311,40 @@ jobs:
                   assertSearchCanOpen(in: app)
               }
 
+              func testCaptionsHelpOffersBrowserOnlyForCurrentVideo() {
+                  continueAfterFailure = false
+                  XCUIDevice.shared.orientation = .portrait
+                  let app = XCUIApplication()
+                  app.launchArguments = ["--ui-test-offline"]
+                  app.launch()
+                  let captions = app.buttons["youtube-captions"]
+                  XCTAssertTrue(captions.waitForExistence(timeout: 10))
+                  XCTAssertTrue(captions.isHittable)
+                  captions.tap()
+                  XCTAssertTrue(app.staticTexts["captions-steps"].waitForExistence(timeout: 8))
+                  XCTAssertTrue(app.staticTexts["captions-select-video"].exists)
+                  XCTAssertFalse(app.buttons["captions-open-video"].exists)
+                  app.buttons["captions-close"].tap()
+
+                  let fixture = app.links["Открыть тестовое видео"]
+                  XCTAssertTrue(fixture.waitForExistence(timeout: 10))
+                  fixture.tap()
+                  XCTAssertTrue(captions.isHittable)
+                  captions.tap()
+                  XCTAssertTrue(app.buttons["captions-open-video"].waitForExistence(timeout: 8))
+                  XCTAssertTrue(app.buttons["captions-open-video"].isHittable)
+                  XCTAssertFalse(app.staticTexts["captions-select-video"].exists)
+              }
+
               private func assertSearchCanOpen(in app: XCUIApplication) {
                   let button = app.buttons["youtube-search"]
                   XCTAssertTrue(button.waitForExistence(timeout: 10))
                   XCTAssertTrue(button.isHittable)
                   XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+                  let captions = app.buttons["youtube-captions"]
+                  XCTAssertTrue(captions.isHittable)
+                  XCTAssertGreaterThanOrEqual(captions.frame.height, 44)
+                  XCTAssertFalse(button.frame.intersects(captions.frame))
                   button.tap()
                   let search = app.alerts["Поиск на YouTube"]
                   XCTAssertTrue(search.waitForExistence(timeout: 5))
