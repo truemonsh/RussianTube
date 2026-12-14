@@ -1,0 +1,117 @@
+name: Build RussianTube IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Create iOS project
+        run: |
+          mkdir -p RussianTube .github
+          cat > project.yml <<'YAML'
+          name: RussianTube
+          options:
+            bundleIdPrefix: com.truemonsh
+            deploymentTarget:
+              iOS: "16.0"
+          targets:
+            RussianTube:
+              type: application
+              platform: iOS
+              sources:
+                - RussianTube
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.truemonsh.russiantube
+                  PRODUCT_NAME: RussianTube
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  INFOPLIST_KEY_CFBundleDisplayName: RussianTube
+                  GENERATE_INFOPLIST_FILE: YES
+          YAML
+
+          cat > RussianTube/RussianTubeApp.swift <<'SWIFT'
+          import SwiftUI
+
+          @main
+          struct RussianTubeApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView()
+                          .preferredColorScheme(.dark)
+                  }
+              }
+          }
+          SWIFT
+
+          cat > RussianTube/ContentView.swift <<'SWIFT'
+          import SwiftUI
+          import WebKit
+
+          struct ContentView: View {
+              var body: some View {
+                  YouTubeWebView()
+                      .ignoresSafeArea()
+                      .background(Color.black)
+              }
+          }
+
+          struct YouTubeWebView: UIViewRepresentable {
+              func makeUIView(context: Context) -> WKWebView {
+                  let config = WKWebViewConfiguration()
+                  config.allowsInlineMediaPlayback = true
+                  config.mediaTypesRequiringUserActionForPlayback = []
+                  let webView = WKWebView(frame: .zero, configuration: config)
+                  webView.isOpaque = false
+                  webView.backgroundColor = .black
+                  webView.scrollView.backgroundColor = .black
+                  webView.allowsBackForwardNavigationGestures = true
+
+                  // Request YouTube's desktop website.
+                  webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+
+                  if let url = URL(string: "https://www.youtube.com") {
+                      webView.load(URLRequest(url: url))
+                  }
+                  return webView
+              }
+
+              func updateUIView(_ uiView: WKWebView, context: Context) {}
+          }
+          SWIFT
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        run: |
+          xcodebuild \
+            -project RussianTube.xcodeproj \
+            -scheme RussianTube \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/RussianTube.app Payload/
+          /usr/bin/zip -r RussianTube-unsigned.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RussianTube-unsigned-IPA
+          path: RussianTube-unsigned.ipa
+          retention-days: 7
