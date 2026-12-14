@@ -7,7 +7,9 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26-intel
+    # The layout gate previously passed on the arm64 macOS 26 image.
+    runs-on: macos-26
+    timeout-minutes: 45
     steps:
       - name: Create iOS project
         run: |
@@ -369,30 +371,81 @@ jobs:
           SWIFT
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        timeout-minutes: 8
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen --version
 
       - name: Generate project
         run: xcodegen generate
 
-      - name: Verify search on iPhone simulator
+      - name: Verify search and subtitle fallback on iPhone simulator
+        timeout-minutes: 32
         run: |
-          set -o pipefail
-          xcrun simctl list devices available -j > "${RUNNER_TEMP}/rt-simulators.json"
-          SIM_ID=$(python3 - "${RUNNER_TEMP}/rt-simulators.json" <<'PY'
+          set -euo pipefail
+          mkdir -p rt-ci
+          arch | tee rt-ci/runner.txt
+          xcodebuild -version | tee -a rt-ci/runner.txt
+          xcrun simctl list devices available -j > rt-ci/simulators.json
+          SIM_ID=$(python3 - rt-ci/simulators.json <<'PY'
           import json, sys
           with open(sys.argv[1]) as f:
               runtimes = json.load(f)["devices"]
-          phones = [d for devices in runtimes.values() for d in devices
-                    if d["name"].startswith("iPhone") and d.get("isAvailable")]
+          phones = [(tuple(map(int, runtime.rsplit("iOS-", 1)[-1].split("-"))), d)
+                    for runtime, devices in runtimes.items() if ".iOS-" in runtime
+                    for d in devices if d["name"].startswith("iPhone") and d.get("isAvailable")]
           if not phones:
               raise SystemExit("No iPhone simulator installed")
-          preferred = next((d for d in phones if d["name"] == "iPhone 17 Pro Max"), phones[-1])
-          print(preferred["udid"])
+          _, phone = max(phones, key=lambda pair: (pair[1]["name"] == "iPhone 17 Pro Max",
+                                                   pair[0], pair[1]["name"], pair[1]["udid"]))
+          print(f'Selected simulator: {phone["name"]} {phone["udid"]}', file=sys.stderr)
+          print(phone["udid"])
           PY
           )
-          xcodebuild test -project RussianTube.xcodeproj -scheme RussianTube \
-            -destination "platform=iOS Simulator,id=$SIM_ID" \
-            -parallel-testing-enabled NO -derivedDataPath build-sim
+
+          # Bound simulator boot and xcodebuild separately so a stuck CoreSimulator/XCTest
+          # diagnostic cannot consume the whole job or prevent artifact collection.
+          cat > rt-ci/run-bounded.py <<'PY'
+          import os, signal, subprocess, sys
+          seconds = int(sys.argv[1])
+          with subprocess.Popen(sys.argv[2:], start_new_session=True) as process:
+              try:
+                  status = process.wait(timeout=seconds)
+              except subprocess.TimeoutExpired:
+                  print(f"Timed out after {seconds}s: {' '.join(sys.argv[2:])}", file=sys.stderr, flush=True)
+                  for sig in (signal.SIGTERM, signal.SIGKILL):
+                      try:
+                          os.killpg(process.pid, sig)
+                      except ProcessLookupError:
+                          break
+                      try:
+                          process.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          pass
+                  status = 124
+          sys.exit(status if status >= 0 else 128 - status)
+          PY
+
+          python3 rt-ci/run-bounded.py 720 \
+            xcrun simctl bootstatus "$SIM_ID" -b 2>&1 | tee rt-ci/simulator-boot.log
+          python3 rt-ci/run-bounded.py 960 \
+            xcodebuild test -project RussianTube.xcodeproj -scheme RussianTube \
+              -destination "platform=iOS Simulator,id=$SIM_ID" -destination-timeout 60 \
+              -parallel-testing-enabled NO -derivedDataPath build-sim \
+              -resultBundlePath "$PWD/rt-ci/RussianTube.xcresult" \
+              2>&1 | tee rt-ci/ui-tests.log
+
+      - name: Retain simulator logs and test results
+        if: always()
+        timeout-minutes: 4
+        uses: actions/upload-artifact@v4
+        with:
+          name: RussianTube-simulator-diagnostics
+          path: rt-ci/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Build unsigned app
         run: |
