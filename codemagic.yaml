@@ -1,0 +1,460 @@
+# Manual runs only. This smoke test does not verify playback captions.
+workflows:
+  russiantube-private-ipa:
+    name: RussianTube UI smoke and unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: "26.0"
+    scripts:
+      - name: Generate app and simulator fixtures
+        script: |
+          set -euo pipefail
+          export RUNNER_TEMP="${TMPDIR:-/tmp}"
+          mkdir -p RussianTube RussianTubeUITests
+          cat > project.yml <<'YAML'
+          name: RussianTube
+          options:
+            bundleIdPrefix: com.truemonsh
+            deploymentTarget:
+              iOS: "16.0"
+          targets:
+            RussianTube:
+              type: application
+              platform: iOS
+              sources:
+                - RussianTube
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.truemonsh.russiantube
+                  PRODUCT_NAME: RussianTube
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  INFOPLIST_KEY_CFBundleDisplayName: RussianTube
+                  GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+            RussianTubeUITests:
+              type: bundle.ui-testing
+              platform: iOS
+              sources: [RussianTubeUITests]
+              dependencies:
+                - target: RussianTube
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+          schemes:
+            RussianTube:
+              build:
+                targets:
+                  RussianTube: all
+              test:
+                targets:
+                  - RussianTubeUITests
+          YAML
+          
+          cat > RussianTube/RussianTubeApp.swift <<'SWIFT'
+          import SwiftUI
+          
+          @main
+          struct RussianTubeApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView()
+                          .preferredColorScheme(.dark)
+                  }
+              }
+          }
+          SWIFT
+          
+          cat > RussianTube/ContentView.swift <<'SWIFT'
+          import SafariServices
+          import SwiftUI
+          import WebKit
+          
+          struct ContentView: View {
+              @State private var showSearch = false
+              @State private var showCaptions = false
+              @State private var currentWatchURL: URL?
+              @State private var query = ""
+              @State private var searchRequest: SearchRequest?
+          
+              var body: some View {
+                  VStack(spacing: 0) {
+                      HStack {
+                          Button {
+                              showCaptions = true
+                          } label: {
+                              Label("Субтитры", systemImage: "captions.bubble")
+                                  .padding(.horizontal, 12)
+                                  .frame(minHeight: 44)
+                          }
+                          .accessibilityIdentifier("youtube-captions")
+                          Spacer()
+                          Button {
+                              showSearch = true
+                          } label: {
+                              Label("Поиск", systemImage: "magnifyingglass")
+                                  .padding(.horizontal, 12)
+                                  .frame(minHeight: 44)
+                          }
+                          .accessibilityIdentifier("youtube-search")
+                      }
+                      .background(Color.black)
+          
+                      YouTubeBrowser(searchRequest: searchRequest) { currentWatchURL = $0 }
+                  }
+                  .background(Color.black.ignoresSafeArea())
+                  .sheet(isPresented: $showCaptions) {
+                      CaptionsHelp(watchURL: currentWatchURL)
+                  }
+                  .alert("Поиск на YouTube", isPresented: $showSearch) {
+                      TextField("Название видео", text: $query)
+                      Button("Найти") {
+                          let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                          if !value.isEmpty {
+                              searchRequest = SearchRequest(query: value)
+                          }
+                      }
+                      Button("Отмена", role: .cancel) {}
+                  }
+              }
+          }
+          
+          struct CaptionsHelp: View {
+              let watchURL: URL?
+              @Environment(\.dismiss) private var dismiss
+              @StateObject private var safari = SafariPresentation()
+          
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(alignment: .leading, spacing: 16) {
+                              Text("В плеере YouTube: ⚙ → Субтитры → Автоперевод → Русский.")
+                                  .accessibilityIdentifier("captions-steps")
+                              Text("Если пункта «Автоперевод» нет, попробуй открыть тот же ролик на сайте YouTube. YouTube может не показывать перевод для некоторых видео.")
+                                  .foregroundStyle(.secondary)
+                              if let watchURL {
+                                  Button {
+                                      safari.open(watchURL)
+                                  } label: {
+                                      Label("Открыть этот ролик в браузере", systemImage: "safari")
+                                  }
+                                  .buttonStyle(.borderedProminent)
+                                  .accessibilityIdentifier("captions-open-video")
+                              } else {
+                                  Text("Сначала открой видео.")
+                                      .accessibilityIdentifier("captions-select-video")
+                              }
+                          }
+                          .frame(maxWidth: .infinity, alignment: .leading)
+                          .padding()
+                      }
+                      .navigationTitle("Субтитры YouTube")
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) {
+                              Button("Закрыть") { dismiss() }
+                                  .accessibilityIdentifier("captions-close")
+                          }
+                      }
+                  }
+                  .background(SafariPresentationAnchor(presentation: safari).frame(width: 0, height: 0))
+              }
+          }
+          
+          final class SafariPresentation: ObservableObject {
+              weak var anchor: UIViewController?
+          
+              func open(_ url: URL) {
+                  guard var presenter = anchor?.viewIfLoaded?.window?.rootViewController else { return }
+                  while let next = presenter.presentedViewController, !next.isBeingDismissed {
+                      presenter = next
+                  }
+                  guard !(presenter is SFSafariViewController) else { return }
+                  presenter.present(SFSafariViewController(url: url), animated: true)
+              }
+          }
+          
+          struct SafariPresentationAnchor: UIViewControllerRepresentable {
+              let presentation: SafariPresentation
+          
+              func makeUIViewController(context: Context) -> UIViewController {
+                  let controller = UIViewController()
+                  controller.view.backgroundColor = .clear
+                  presentation.anchor = controller
+                  return controller
+              }
+          
+              func updateUIViewController(_ controller: UIViewController, context: Context) {
+                  presentation.anchor = controller
+              }
+          }
+          
+          struct SearchRequest {
+              let query: String
+              let id = UUID()
+          }
+          
+          struct YouTubeBrowser: UIViewRepresentable {
+              let searchRequest: SearchRequest?
+              let onWatchURLChange: (URL?) -> Void
+          
+              final class Coordinator: NSObject, WKNavigationDelegate {
+                  var lastSearchID: UUID?
+                  var urlObservation: NSKeyValueObservation?
+                  var onWatchURLChange: (URL?) -> Void
+                  private let isOffline = ProcessInfo.processInfo.arguments.contains("--ui-test-offline")
+          
+                  init(onWatchURLChange: @escaping (URL?) -> Void) {
+                      self.onWatchURLChange = onWatchURLChange
+                  }
+          
+                  func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                               decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                      guard isOffline, let url = action.request.url,
+                            let watchURL = YouTubeBrowser.canonicalWatchURL(url) else {
+                          decisionHandler(.allow)
+                          return
+                      }
+                      onWatchURLChange(watchURL)
+                      decisionHandler(.cancel)
+                  }
+              }
+          
+              func makeCoordinator() -> Coordinator { Coordinator(onWatchURLChange: onWatchURLChange) }
+          
+              func makeUIView(context: Context) -> WKWebView {
+                  let configuration = WKWebViewConfiguration()
+                  configuration.allowsInlineMediaPlayback = true
+                  configuration.preferences.isElementFullscreenEnabled = true
+                  configuration.defaultWebpagePreferences.preferredContentMode = .mobile
+          
+                  let webView = WKWebView(frame: .zero, configuration: configuration)
+                  webView.isOpaque = false
+                  webView.backgroundColor = .black
+                  webView.scrollView.backgroundColor = .black
+                  webView.allowsBackForwardNavigationGestures = true
+                  webView.navigationDelegate = context.coordinator
+                  context.coordinator.urlObservation = webView.observe(\.url, options: [.new]) { [weak coordinator = context.coordinator] view, _ in
+                      let watchURL = view.url.flatMap(Self.canonicalWatchURL)
+                      DispatchQueue.main.async {
+                          coordinator?.onWatchURLChange(watchURL)
+                      }
+                  }
+          
+                  if ProcessInfo.processInfo.arguments.contains("--ui-test-offline") {
+                      webView.loadHTMLString("""
+                      <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+                      <body><h1>RussianTube UI fixture</h1>
+                      <a href="https://m.youtube.com/watch?v=Gvhu1lX0UDw&amp;list=unrelated">Открыть тестовое видео</a>
+                      </body>
+                      """, baseURL: nil)
+                  } else {
+                      Self.load(path: "/", query: nil, in: webView)
+                  }
+                  return webView
+              }
+          
+              func updateUIView(_ webView: WKWebView, context: Context) {
+                  context.coordinator.onWatchURLChange = onWatchURLChange
+                  guard let searchRequest,
+                        context.coordinator.lastSearchID != searchRequest.id else { return }
+                  context.coordinator.lastSearchID = searchRequest.id
+                  Self.load(path: "/results", query: searchRequest.query, in: webView)
+              }
+          
+              private static func canonicalWatchURL(_ url: URL) -> URL? {
+                  guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                        parts.scheme == "https",
+                        let host = parts.host?.lowercased(),
+                        ["www.youtube.com", "m.youtube.com", "youtube.com", "youtu.be"].contains(host) else { return nil }
+                  let candidate: String?
+                  if host == "youtu.be" {
+                      candidate = parts.path.split(separator: "/").count == 1
+                          ? parts.path.split(separator: "/").first.map(String.init) : nil
+                  } else if parts.path == "/watch" {
+                      candidate = parts.queryItems?.first(where: { $0.name == "v" })?.value
+                  } else {
+                      candidate = nil
+                  }
+                  guard let videoID = candidate, videoID.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil else { return nil }
+                  var canonical = URLComponents()
+                  canonical.scheme = "https"
+                  canonical.host = "www.youtube.com"
+                  canonical.path = "/watch"
+                  canonical.queryItems = [URLQueryItem(name: "v", value: videoID)]
+                  return canonical.url
+              }
+          
+              private static func load(path: String, query: String?, in webView: WKWebView) {
+                  var components = URLComponents()
+                  components.scheme = "https"
+                  components.host = "m.youtube.com"
+                  components.path = path
+                  components.queryItems = [URLQueryItem(name: "hl", value: "ru")]
+                  if let query {
+                      components.queryItems?.append(URLQueryItem(name: "search_query", value: query))
+                  }
+                  guard let url = components.url else { return }
+                  var request = URLRequest(url: url)
+                  request.setValue("ru-RU,ru;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+                  webView.load(request)
+              }
+          }
+          SWIFT
+          
+          cat > RussianTubeUITests/SearchLayoutTests.swift <<'SWIFT'
+          import XCTest
+          
+          final class SearchLayoutTests: XCTestCase {
+              override func tearDown() {
+                  XCUIDevice.shared.orientation = .portrait
+                  super.tearDown()
+              }
+          
+              func testSearchIsVisibleInPortraitAndLandscape() {
+                  continueAfterFailure = false
+                  XCUIDevice.shared.orientation = .portrait
+                  let app = XCUIApplication()
+                  app.launchArguments = ["--ui-test-offline"]
+                  app.launch()
+                  assertSearchCanOpen(in: app)
+                  XCUIDevice.shared.orientation = .landscapeLeft
+                  let rotated = NSPredicate { _, _ in app.frame.width > app.frame.height }
+                  let rotation = expectation(for: rotated, evaluatedWith: app)
+                  wait(for: [rotation], timeout: 10)
+                  assertSearchCanOpen(in: app)
+              }
+          
+              func testCaptionsHelpOffersBrowserOnlyForCurrentVideo() {
+                  continueAfterFailure = false
+                  XCUIDevice.shared.orientation = .portrait
+                  let app = XCUIApplication()
+                  app.launchArguments = ["--ui-test-offline"]
+                  app.launch()
+                  let captions = app.buttons["youtube-captions"]
+                  XCTAssertTrue(captions.waitForExistence(timeout: 10))
+                  XCTAssertTrue(captions.isHittable)
+                  captions.tap()
+                  XCTAssertTrue(app.staticTexts["captions-steps"].waitForExistence(timeout: 8))
+                  XCTAssertTrue(app.staticTexts["captions-select-video"].exists)
+                  XCTAssertFalse(app.buttons["captions-open-video"].exists)
+                  app.buttons["captions-close"].tap()
+          
+                  let fixture = app.links["Открыть тестовое видео"]
+                  XCTAssertTrue(fixture.waitForExistence(timeout: 10))
+                  fixture.tap()
+                  XCTAssertTrue(captions.isHittable)
+                  captions.tap()
+                  XCTAssertTrue(app.buttons["captions-open-video"].waitForExistence(timeout: 8))
+                  XCTAssertTrue(app.buttons["captions-open-video"].isHittable)
+                  XCTAssertFalse(app.staticTexts["captions-select-video"].exists)
+              }
+          
+              private func assertSearchCanOpen(in app: XCUIApplication) {
+                  let button = app.buttons["youtube-search"]
+                  XCTAssertTrue(button.waitForExistence(timeout: 10))
+                  XCTAssertTrue(button.isHittable)
+                  XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+                  let captions = app.buttons["youtube-captions"]
+                  XCTAssertTrue(captions.isHittable)
+                  XCTAssertGreaterThanOrEqual(captions.frame.height, 44)
+                  XCTAssertFalse(button.frame.intersects(captions.frame))
+                  button.tap()
+                  let search = app.alerts["Поиск на YouTube"]
+                  XCTAssertTrue(search.waitForExistence(timeout: 5))
+                  XCTAssertTrue(search.textFields.firstMatch.exists)
+                  search.buttons["Отмена"].tap()
+              }
+          }
+          SWIFT
+      - name: Install XcodeGen and generate project
+        script: |
+          set -euo pipefail
+          export RUNNER_TEMP="${TMPDIR:-/tmp}"
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen --version
+          xcodegen generate
+      - name: Verify search and documented subtitle fallback
+        script: |
+          set -euo pipefail
+          export RUNNER_TEMP="${TMPDIR:-/tmp}"
+          set -euo pipefail
+          mkdir -p rt-ci
+          arch | tee rt-ci/runner.txt
+          xcodebuild -version | tee -a rt-ci/runner.txt
+          xcrun simctl list devices available -j > rt-ci/simulators.json
+          SIM_ID=$(python3 - rt-ci/simulators.json <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              runtimes = json.load(f)["devices"]
+          phones = [(tuple(map(int, runtime.rsplit("iOS-", 1)[-1].split("-"))), d)
+                    for runtime, devices in runtimes.items() if ".iOS-" in runtime
+                    for d in devices if d["name"].startswith("iPhone") and d.get("isAvailable")]
+          if not phones:
+              raise SystemExit("No iPhone simulator installed")
+          _, phone = max(phones, key=lambda pair: (pair[1]["name"] == "iPhone 17 Pro Max",
+                                                   pair[0], pair[1]["name"], pair[1]["udid"]))
+          print(f'Selected simulator: {phone["name"]} {phone["udid"]}', file=sys.stderr)
+          print(phone["udid"])
+          PY
+          )
+          
+          # Bound simulator boot and xcodebuild separately so a stuck CoreSimulator/XCTest
+          # diagnostic cannot consume the whole job or prevent artifact collection.
+          cat > rt-ci/run-bounded.py <<'PY'
+          import os, signal, subprocess, sys
+          seconds = int(sys.argv[1])
+          with subprocess.Popen(sys.argv[2:], start_new_session=True) as process:
+              try:
+                  status = process.wait(timeout=seconds)
+              except subprocess.TimeoutExpired:
+                  print(f"Timed out after {seconds}s: {' '.join(sys.argv[2:])}", file=sys.stderr, flush=True)
+                  for sig in (signal.SIGTERM, signal.SIGKILL):
+                      try:
+                          os.killpg(process.pid, sig)
+                      except ProcessLookupError:
+                          break
+                      try:
+                          process.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          pass
+                  status = 124
+          sys.exit(status if status >= 0 else 128 - status)
+          PY
+          
+          python3 rt-ci/run-bounded.py 720 \
+            xcrun simctl bootstatus "$SIM_ID" -b 2>&1 | tee rt-ci/simulator-boot.log
+          python3 rt-ci/run-bounded.py 960 \
+            xcodebuild test -project RussianTube.xcodeproj -scheme RussianTube \
+              -destination "platform=iOS Simulator,id=$SIM_ID" -destination-timeout 60 \
+              -parallel-testing-enabled NO -derivedDataPath "$RUNNER_TEMP/russiantube-test" \
+              -resultBundlePath "$PWD/rt-ci/RussianTube.xcresult" \
+              2>&1 | tee rt-ci/ui-tests.log
+      - name: Build unsigned app
+        script: |
+          set -euo pipefail
+          export RUNNER_TEMP="${TMPDIR:-/tmp}"
+          xcodebuild \
+            -project RussianTube.xcodeproj \
+            -scheme RussianTube \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+      - name: Package and verify IPA
+        script: |
+          set -euo pipefail
+          export RUNNER_TEMP="${TMPDIR:-/tmp}"
+          /usr/libexec/PlistBuddy -c 'Print :UILaunchScreen' build/Build/Products/Release-iphoneos/RussianTube.app/Info.plist
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/RussianTube.app Payload/
+          /usr/bin/zip -r RussianTube-unsigned.ipa Payload
+          /usr/bin/unzip -tq RussianTube-unsigned.ipa
+    artifacts:
+      - RussianTube-unsigned.ipa
+      - rt-ci/*.log
+      - rt-ci/*.txt
