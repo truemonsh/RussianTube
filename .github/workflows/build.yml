@@ -3,7 +3,7 @@ name: Build RussianTube IPA
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, test/ios-viewport-captions]
 
 jobs:
   build:
@@ -32,6 +32,7 @@ jobs:
                   TARGETED_DEVICE_FAMILY: "1,2"
                   INFOPLIST_KEY_CFBundleDisplayName: RussianTube
                   GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
           YAML
 
           cat > RussianTube/RussianTubeApp.swift <<'SWIFT'
@@ -64,8 +65,24 @@ jobs:
           struct YouTubeBrowser: UIViewRepresentable {
               func makeUIView(context: Context) -> WKWebView {
                   let configuration = WKWebViewConfiguration()
-                  // Let iOS/WebKit use its native fullscreen video presentation.
-                  configuration.allowsInlineMediaPlayback = false
+                  // Keep playback in the web player so its caption overlay can remain visible.
+                  configuration.allowsInlineMediaPlayback = true
+                  configuration.preferences.isElementFullscreenEnabled = true
+                  configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+                  let inlinePlayback = WKUserScript(source: """
+                  (() => {
+                      if (location.hostname !== 'www.youtube.com') return;
+                      const allowInline = (root) => {
+                          if (root instanceof HTMLVideoElement) root.playsInline = true;
+                          root.querySelectorAll?.('video').forEach(video => video.playsInline = true);
+                      };
+                      new MutationObserver(records => records.forEach(record =>
+                          record.addedNodes.forEach(allowInline)
+                      )).observe(document, { childList: true, subtree: true });
+                      allowInline(document);
+                  })();
+                  """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+                  configuration.userContentController.addUserScript(inlinePlayback)
                   configuration.mediaTypesRequiringUserActionForPlayback = []
 
                   let webView = WKWebView(frame: .zero, configuration: configuration)
@@ -75,10 +92,6 @@ jobs:
                   webView.scrollView.contentInsetAdjustmentBehavior = .never
                   webView.allowsBackForwardNavigationGestures = true
                   webView.allowsLinkPreview = true
-
-                  // Request desktop layout, similar to Safari's "Request Desktop Website".
-                  webView.configuration.defaultWebpagePreferences.preferredContentMode = .desktop
-                  webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 
                   if let url = URL(string: "https://www.youtube.com") {
                       var request = URLRequest(url: url)
@@ -113,6 +126,7 @@ jobs:
 
       - name: Package IPA
         run: |
+          /usr/libexec/PlistBuddy -c 'Print :UILaunchScreen' build/Build/Products/Release-iphoneos/RussianTube.app/Info.plist
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/RussianTube.app Payload/
           /usr/bin/zip -r RussianTube-unsigned.ipa Payload
