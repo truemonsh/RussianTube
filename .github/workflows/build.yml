@@ -123,7 +123,7 @@ jobs:
           struct CaptionsHelp: View {
               let watchURL: URL?
               @Environment(\.dismiss) private var dismiss
-              @State private var showBrowser = false
+              @StateObject private var safari = SafariPresentation()
 
               var body: some View {
                   NavigationStack {
@@ -135,17 +135,12 @@ jobs:
                                   .foregroundStyle(.secondary)
                               if let watchURL {
                                   Button {
-                                      showBrowser = true
+                                      safari.open(watchURL)
                                   } label: {
                                       Label("Открыть этот ролик в браузере", systemImage: "safari")
                                   }
                                   .buttonStyle(.borderedProminent)
                                   .accessibilityIdentifier("captions-open-video")
-                                  .sheet(isPresented: $showBrowser) {
-                                      SafariPlayer(url: watchURL)
-                                          .ignoresSafeArea()
-                                          .accessibilityIdentifier("captions-browser")
-                                  }
                               } else {
                                   Text("Сначала открой видео.")
                                       .accessibilityIdentifier("captions-select-video")
@@ -162,17 +157,36 @@ jobs:
                           }
                       }
                   }
+                  .background(SafariPresentationAnchor(presentation: safari).frame(width: 0, height: 0))
               }
           }
 
-          struct SafariPlayer: UIViewControllerRepresentable {
-              let url: URL
+          final class SafariPresentation: ObservableObject {
+              weak var anchor: UIViewController?
 
-              func makeUIViewController(context: Context) -> SFSafariViewController {
-                  SFSafariViewController(url: url)
+              func open(_ url: URL) {
+                  guard var presenter = anchor?.viewIfLoaded?.window?.rootViewController else { return }
+                  while let next = presenter.presentedViewController, !next.isBeingDismissed {
+                      presenter = next
+                  }
+                  guard !(presenter is SFSafariViewController) else { return }
+                  presenter.present(SFSafariViewController(url: url), animated: true)
+              }
+          }
+
+          struct SafariPresentationAnchor: UIViewControllerRepresentable {
+              let presentation: SafariPresentation
+
+              func makeUIViewController(context: Context) -> UIViewController {
+                  let controller = UIViewController()
+                  controller.view.backgroundColor = .clear
+                  presentation.anchor = controller
+                  return controller
               }
 
-              func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+              func updateUIViewController(_ controller: UIViewController, context: Context) {
+                  presentation.anchor = controller
+              }
           }
 
           struct SearchRequest {
