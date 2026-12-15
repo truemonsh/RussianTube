@@ -23,7 +23,10 @@ workflows:
               type: application
               platform: iOS
               sources:
-                - RussianTube
+                - path: RussianTube
+                  excludes: [AutoRussianCaptions.js]
+                - path: RussianTube/AutoRussianCaptions.js
+                  buildPhase: resources
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.truemonsh.russiantube
@@ -130,7 +133,7 @@ workflows:
                   NavigationStack {
                       ScrollView {
                           VStack(alignment: .leading, spacing: 16) {
-                              Text("В плеере YouTube: ⚙ → Субтитры → Автоперевод → Русский.")
+                              Text("RussianTube пробует включить русские субтитры автоматически. Вручную: ⚙ → Субтитры → Автоперевод → Русский.")
                                   .accessibilityIdentifier("captions-steps")
                               Text("Если пункта «Автоперевод» нет, попробуй открыть тот же ролик на сайте YouTube. YouTube может не показывать перевод для некоторых видео.")
                                   .foregroundStyle(.secondary)
@@ -228,6 +231,13 @@ workflows:
                   configuration.allowsInlineMediaPlayback = true
                   configuration.preferences.isElementFullscreenEnabled = true
                   configuration.defaultWebpagePreferences.preferredContentMode = .mobile
+          
+                  if !ProcessInfo.processInfo.arguments.contains("--ui-test-offline"),
+                     let url = Bundle.main.url(forResource: "AutoRussianCaptions", withExtension: "js"),
+                     let source = try? String(contentsOf: url, encoding: .utf8) {
+                      configuration.userContentController.addUserScript(WKUserScript(
+                          source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+                  }
           
                   let webView = WKWebView(frame: .zero, configuration: configuration)
                   webView.isOpaque = false
@@ -368,6 +378,10 @@ workflows:
               }
           }
           SWIFT
+      - name: Test automatic subtitle selection
+        script: |
+          set -euo pipefail
+          node --test Tests/test-auto-captions.cjs
       - name: Install XcodeGen and generate project
         script: |
           set -euo pipefail
@@ -452,6 +466,7 @@ workflows:
           export RUNNER_TEMP="${TMPDIR:-/tmp}"
           /usr/libexec/PlistBuddy -c 'Print :UILaunchScreen' build/Build/Products/Release-iphoneos/RussianTube.app/Info.plist
           test -f build/Build/Products/Release-iphoneos/RussianTube.app/Assets.car
+          cmp RussianTube/AutoRussianCaptions.js build/Build/Products/Release-iphoneos/RussianTube.app/AutoRussianCaptions.js
           python3 - <<'PY'
           from pathlib import Path
           import plistlib
@@ -465,7 +480,10 @@ workflows:
           cp -R build/Build/Products/Release-iphoneos/RussianTube.app Payload/
           /usr/bin/zip -r RussianTube-unsigned.ipa Payload
           /usr/bin/unzip -tq RussianTube-unsigned.ipa
+          /usr/bin/zip -0 RussianTube-IPA-download.zip RussianTube-unsigned.ipa
+          /usr/bin/unzip -p RussianTube-IPA-download.zip RussianTube-unsigned.ipa | cmp - RussianTube-unsigned.ipa
     artifacts:
       - RussianTube-unsigned.ipa
+      - RussianTube-IPA-download.zip
       - rt-ci/*.log
       - rt-ci/*.txt
