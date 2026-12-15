@@ -27,6 +27,7 @@ workflows:
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.truemonsh.russiantube
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
                   PRODUCT_NAME: RussianTube
                   SWIFT_VERSION: "5.0"
                   TARGETED_DEVICE_FAMILY: "1,2"
@@ -450,6 +451,16 @@ workflows:
           set -euo pipefail
           export RUNNER_TEMP="${TMPDIR:-/tmp}"
           /usr/libexec/PlistBuddy -c 'Print :UILaunchScreen' build/Build/Products/Release-iphoneos/RussianTube.app/Info.plist
+          test -f build/Build/Products/Release-iphoneos/RussianTube.app/Assets.car
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          app = Path("build/Build/Products/Release-iphoneos/RussianTube.app")
+          with (app / "Info.plist").open("rb") as f:
+              primary = plistlib.load(f).get("CFBundleIcons", {}).get("CFBundlePrimaryIcon", {})
+          if primary.get("CFBundleIconName") != "AppIcon":
+              raise SystemExit("Packaged app is missing the AppIcon asset")
+          PY
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/RussianTube.app Payload/
           /usr/bin/zip -r RussianTube-unsigned.ipa Payload
