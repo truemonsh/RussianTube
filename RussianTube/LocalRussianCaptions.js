@@ -29,11 +29,23 @@
         }
     };
     const reset = () => { clear(); cue = null; serial++; };
+    const activePlayer = () => {
+        const desktop = document.querySelector('#movie_player');
+        const mobile = document.querySelector('ytm-player, #player-container-id, #player-container');
+        for (const root of [desktop, mobile]) {
+            const video = root?.querySelector('video');
+            if (video) return {root, mobile, video};
+        }
+        return null;
+    };
+    const adPlaying = root => root?.classList.contains('ad-showing') ||
+        root?.classList.contains('ad-interrupting');
     const sample = () => {
-        const id = watchID(), player = document.querySelector('#movie_player');
-        const video = player?.querySelector('video');
-        if (!enabled || !id || !video || video.seeking || video.ended || document.hidden ||
-            player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting')) return null;
+        const id = watchID();
+        if (!enabled || !id || document.hidden) return null;
+        const active = activePlayer();
+        if (!active || active.video.seeking || active.video.ended || adPlaying(active.root)) return null;
+        const player = active.root;
         const lines = [...player.querySelectorAll('.ytp-caption-segment')].filter(visible);
         const text = normalize(lines.map(label).join(' '));
         const container = lines[0]?.closest('.ytp-caption-window-container') ||
@@ -107,16 +119,15 @@
         const j = job;
         if (!enabled || j.done || document.hidden || Date.now() < j.next) return;
         if (Date.now() > j.until) { finish(j); return; }
-        const player = document.querySelector('#movie_player');
-        const mobile = document.querySelector('ytm-player, #player-container-id, #player-container');
-        if (!player && !mobile) return;
-        if (player?.classList.contains('ad-showing') || player?.classList.contains('ad-interrupting')) {
+        const active = activePlayer();
+        if (!active) return;
+        const {root, mobile, video} = active;
+        if (adPlaying(root)) {
             if (!j.opened) j.until = Date.now() + 16000;
             return;
         }
-        const video = (player || mobile).querySelector('video');
-        if (!video || video.readyState < 1 || video.ended) return;
-        const rows = [...new Set([...(player || mobile).querySelectorAll(rowsSelector),
+        if (video.readyState < 1 || video.ended) return;
+        const rows = [...new Set([...root.querySelectorAll(rowsSelector),
             ...document.querySelectorAll('ytm-menu-popup-renderer button,ytm-menu-item[role="button"]')])]
             .filter(visible);
         const click = (node, phase) => {
@@ -127,7 +138,7 @@
         };
         if (j.phase === 'open') {
             if (rows.length) { j.user = true; finish(j); return; }
-            const settings = [...(player?.querySelectorAll('.ytp-settings-button') || [])].find(visible) ||
+            const settings = [...root.querySelectorAll('.ytp-settings-button')].find(visible) ||
                 [...(mobile?.querySelectorAll(buttonSelector) || [])]
                     .find(e => visible(e) && mobileSetting(normalize(e.getAttribute('aria-label') || e.title)));
             if (!settings || settings.disabled || settings.getAttribute('aria-disabled') === 'true') return;
