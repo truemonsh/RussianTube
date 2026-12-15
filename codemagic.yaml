@@ -149,7 +149,8 @@ workflows:
                   }
                   .background(Color.black.ignoresSafeArea())
                   .sheet(isPresented: $showCaptions) {
-                      CaptionsHelp(watchURL: currentWatchURL)
+                      CaptionsHelp(watchURL: currentWatchURL, local: local,
+                                   localRequested: wantsLocalRussian)
                   }
                   .alert("Поиск на YouTube", isPresented: $showSearch) {
                       TextField("Название видео", text: $query)
@@ -166,6 +167,8 @@ workflows:
           
           struct CaptionsHelp: View {
               let watchURL: URL?
+              @ObservedObject var local: LocalCaptions
+              let localRequested: Bool
               @Environment(\.dismiss) private var dismiss
               @StateObject private var safari = SafariPresentation()
           
@@ -173,8 +176,14 @@ workflows:
                   NavigationStack {
                       ScrollView {
                           VStack(alignment: .leading, spacing: 16) {
-                              Text("Кнопка «РУС» включает перевод английских реплик внутри приложения. При первом запуске iPhone может попросить загрузить языки. Если перевод недоступен, исходные субтитры остаются.")
+                              Text("Кнопка «РУС» включает русский перевод в верхней части плеера. Исходные английские субтитры остаются внизу. При первом запуске iPhone может попросить загрузить языки.")
                                   .accessibilityIdentifier("captions-steps")
+                              if localRequested {
+                                  Text("Перевод: " + (local.failed ? "Перевод Apple недоступен" : local.stage.rawValue))
+                                      .font(.footnote)
+                                      .foregroundStyle(.secondary)
+                                      .accessibilityIdentifier("local-russian-status")
+                              }
                               Text("Если у ролика нет английских или русских субтитров, приложение не может их перевести.")
                                   .foregroundStyle(.secondary)
                               if let watchURL {
@@ -247,20 +256,30 @@ workflows:
               final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
                   weak var local: LocalCaptions?
                   var enabled = false
-                  var lastToken: String?
+                  var lastFrameKey: String?
 
                   func sync(_ view: WKWebView, force: Bool = false) {
-                      if force { lastToken = nil }
+                      if force { lastFrameKey = nil }
                       let value = enabled ? "true" : "false"
                       view.evaluateJavaScript("window.rtLocalRussian?.setEnabled(\(value))")
-                      guard enabled, let translation = local?.rendered,
-                            lastToken != translation.token else { return }
-                      lastToken = translation.token
+                      guard enabled, let translation = local?.rendered else { return }
+                      let key = translation.epoch + ":" + String(translation.sequence)
+                      guard lastFrameKey != key else { return }
+                      lastFrameKey = key
                       view.callAsyncJavaScript(
-                          "return window.rtLocalRussian?.render(token, text) ?? false",
-                          arguments: ["token": translation.token, "text": translation.text],
-                          in: nil, in: .page, completionHandler: nil
-                      )
+                          "return window.rtLocalRussian?.render(epoch, sequence, text) ?? false",
+                          arguments: ["epoch": translation.epoch, "sequence": translation.sequence,
+                                      "text": translation.text],
+                          in: nil, in: .page
+                      ) { [weak self] result in
+                          switch result {
+                          case .success(let value):
+                              self?.local?.acknowledge(translation, accepted: (value as? Bool) == true,
+                                                       bridgeFailed: false)
+                          case .failure:
+                              self?.local?.acknowledge(translation, accepted: false, bridgeFailed: true)
+                          }
+                      }
                   }
 
                   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -272,8 +291,13 @@ workflows:
                       guard enabled, message.name == "localRussianCue", message.frameInfo.isMainFrame,
                             let url = message.webView?.url, YouTubeBrowser.canonicalWatchURL(url) != nil,
                             let payload = message.body as? [String: String],
-                            let token = payload["token"], let text = payload["text"] else { return }
-                      local?.receive(token: token, text: text)
+                            let epoch = payload["epoch"] else { return }
+                      if payload["kind"] == "reset" {
+                          local?.invalidate(epoch: epoch)
+                      } else if payload["kind"] == "cue", let rawSequence = payload["sequence"],
+                                let sequence = Int(rawSequence), let text = payload["text"] {
+                          local?.receive(epoch: epoch, sequence: sequence, text: text)
+                      }
                   }
                   var lastSearchID: UUID?
                   var urlObservation: NSKeyValueObservation?
@@ -341,7 +365,7 @@ workflows:
           
               func updateUIView(_ webView: WKWebView, context: Context) {
                   context.coordinator.onWatchURLChange = onWatchURLChange
-                  if context.coordinator.enabled != enabled { context.coordinator.lastToken = nil }
+                  if context.coordinator.enabled != enabled { context.coordinator.lastFrameKey = nil }
                   context.coordinator.enabled = enabled
                   context.coordinator.sync(webView)
                   guard let searchRequest,

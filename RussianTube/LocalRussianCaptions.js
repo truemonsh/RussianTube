@@ -9,58 +9,78 @@
     };
     const normalize = s => (s || '').replace(/[\s\u200e\u200f]+/g, ' ').trim();
     const label = e => normalize(e.innerText || e.getAttribute('aria-label') || e.textContent);
-    const visible = e => e && e.getClientRects().length > 0 &&
-        getComputedStyle(e).visibility !== 'hidden' && !e.closest('[aria-hidden="true"]');
+    const painted = e => e && e.getClientRects().length > 0 &&
+        getComputedStyle(e).visibility !== 'hidden';
+    const visible = e => painted(e) && !e.closest('[aria-hidden="true"]');
     const russian = s => /^(?:Russian|Русский(?: язык)?|Rosyjski)(?:\s*\([^)]*\))?$/i.test(s);
     const captionMenu = s => /^(?:Subtitles\/CC|Subtitles|Captions|Субтитры|Napisy)(?:\s|$|\()/i.test(s);
     const mobileSetting = s => /^(?:Settings|Настройки|Ustawienia)$/i.test(s);
     const buttonSelector = 'button,[role="button"]';
     const rowsSelector = '.ytp-menuitem,[role="menuitem"],[role="menuitemradio"],' +
         'ytm-menu-popup-renderer button,ytm-menu-item button,ytm-menu-item[role="button"]';
-    let job = null, enabled = false, cue = null, serial = 0;
-    let overlay = null, original = null;
+    const MAX_LAG_MS = 1500;
+    const DISPLAY_MS = 1500;
+    let job = null, enabled = false, scope = null, serial = 0, generation = 0;
+    let overlay = null, overlayUntil = 0, lastShown = 0, lastText = '';
+    const pending = new Map();
     const page = String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+    const epoch = () => page + ':' + generation;
+    const send = payload => window.webkit?.messageHandlers?.localRussianCue?.postMessage(payload);
     const clear = () => {
         overlay?.remove();
         overlay = null;
-        if (original) {
-            original.node.style.setProperty('opacity', original.opacity, original.priority);
-            original = null;
-        }
+        overlayUntil = 0;
     };
-    const reset = () => { clear(); cue = null; serial++; };
-    const activePlayer = () => {
+    const reset = () => {
+        if (scope) send({kind: 'reset', epoch: epoch()});
+        scope = null;
+        generation++;
+        pending.clear();
+        lastText = '';
+        clear();
+    };
+    const players = () => {
         const desktop = document.querySelector('#movie_player');
         const mobile = document.querySelector('ytm-player, #player-container-id, #player-container');
-        for (const root of [desktop, mobile]) {
-            const video = root?.querySelector('video');
-            if (video) return {root, mobile, video};
-        }
-        return null;
+        return [...new Set([desktop, mobile])].flatMap(root => {
+            const video = [...(root?.querySelectorAll('video') || [])].find(painted);
+            return video ? [{root, mobile, video}] : [];
+        });
     };
+    const activePlayer = () => players()[0];
     const adPlaying = root => root?.classList.contains('ad-showing') ||
         root?.classList.contains('ad-interrupting');
-    const sample = () => {
-        const id = watchID();
-        if (!enabled || !id || document.hidden) return null;
-        const active = activePlayer();
-        if (!active || active.video.seeking || active.video.ended || adPlaying(active.root)) return null;
-        const player = active.root;
-        const lines = [...player.querySelectorAll('.ytp-caption-segment')].filter(visible);
+    const capture = player => {
+        const lines = [...player.root.querySelectorAll('.ytp-caption-segment')].filter(painted);
         const text = normalize(lines.map(label).join(' '));
-        const container = lines[0]?.closest('.ytp-caption-window-container') ||
-            player.querySelector('.ytp-caption-window-container');
-        if (!container || !/[a-z]{2}/i.test(text) || /[а-яё]/i.test(text) || text.length > 420) return null;
-        return {id, player, text, container};
+        return /[a-z]{2}/i.test(text) && !/[а-яё]/i.test(text) && text.length <= 420 ? text : '';
     };
     const sync = () => {
-        const next = sample();
-        if (next && cue && next.id === cue.id && next.player === cue.player &&
-            next.container === cue.container && next.text === cue.text) return;
-        reset();
-        if (!next) return;
-        cue = {...next, token: page + ':' + serial};
-        window.webkit?.messageHandlers?.localRussianCue?.postMessage({token: cue.token, text: cue.text});
+        const now = Date.now();
+        if (overlay && now >= overlayUntil) clear();
+        for (const [seq, item] of pending) {
+            if (now - item.at > MAX_LAG_MS) pending.delete(seq);
+        }
+        const id = watchID();
+        if (!enabled || !id || document.hidden) { if (scope) reset(); return; }
+        const candidates = players().filter(({root, video}) => !video.seeking && !video.ended && !adPlaying(root));
+        const matched = candidates.map(player => ({player, text: capture(player)}));
+        // Prefer the root that actually contains the visible source captions.
+        const chosen = matched.find(x => x.text) ||
+            matched.find(x => x.player.root === scope?.root) || matched[0];
+        if (!chosen) { if (scope) reset(); return; }
+        const {player: {root, video}, text} = chosen;
+        if (!scope || scope.id !== id || scope.root !== root || scope.video !== video) {
+            reset();
+            scope = {id, root, video};
+        }
+        if (text === lastText) return;
+        lastText = text;
+        if (!text) return;
+        const seq = ++serial;
+        pending.set(seq, {at: now});
+        if (pending.size > 24) pending.delete(pending.keys().next().value);
+        send({kind: 'cue', epoch: epoch(), sequence: String(seq), text});
     };
     window.rtLocalRussian = {
         setEnabled(value) {
@@ -70,26 +90,27 @@
             if (job) finish(job);
             job = null;
         },
-        render(token, translated) {
+        render(sourceEpoch, seq, translated) {
             sync();
-            if (!cue || cue.token !== token || typeof translated !== 'string' ||
+            const source = pending.get(seq);
+            if (!scope || epoch() !== sourceEpoch || !Number.isSafeInteger(seq) ||
+                seq <= lastShown || !source || typeof translated !== 'string' ||
                 !/[а-яё]/i.test(translated) || translated.length > 850) return false;
+            lastShown = seq;
+            for (const previous of pending.keys()) if (previous <= seq) pending.delete(previous);
             clear();
-            // The original stays visible until a timely matching translation is available.
-            const node = cue.container;
-            original = {node, opacity: node.style.getPropertyValue('opacity'),
-                priority: node.style.getPropertyPriority('opacity')};
+            // The original remains visible; show Russian above it, including when a result lags.
             overlay = document.createElement('div');
             overlay.setAttribute('role', 'presentation');
-            Object.assign(overlay.style, {position:'absolute', left:'8%', right:'8%', bottom:'17%',
+            Object.assign(overlay.style, {position:'absolute', left:'8%', right:'8%', top:'9%',
                 pointerEvents:'none', zIndex:'70', textAlign:'center', color:'white'});
             const span = document.createElement('span');
             Object.assign(span.style, {background:'rgba(0,0,0,.85)', padding:'.12em .25em',
                 font:'600 clamp(14px, 3.8vw, 30px) system-ui', whiteSpace:'pre-wrap'});
             span.textContent = translated;
             overlay.appendChild(span);
-            cue.player.appendChild(overlay);
-            node.style.setProperty('opacity', '0', 'important');
+            scope.root.appendChild(overlay);
+            overlayUntil = Date.now() + DISPLAY_MS;
             return true;
         }
     };

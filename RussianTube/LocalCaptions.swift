@@ -2,25 +2,62 @@ import SwiftUI
 import Translation
 
 final class LocalCaptions: ObservableObject {
-    struct Cue {
-        let token: String
+    struct Frame {
+        let epoch: String
+        let sequence: Int
         let text: String
     }
-    struct Rendered {
-        let token: String
-        let text: String
+    private struct Cue {
+        let frame: Frame
+        let receivedAt: TimeInterval
     }
-    @Published private(set) var rendered: Rendered?
+
+    enum Stage: String {
+        case waiting = "Ожидает английскую реплику"
+        case captured = "Английская реплика получена"
+        case translated = "Перевод Apple получен"
+        case displayed = "Плеер принял русскую реплику"
+        case missed = "Плеер не показал русскую реплику"
+        case bridgeError = "Не удалось передать перевод плееру"
+    }
+
+    @Published private(set) var rendered: Frame?
+    @Published private(set) var stage: Stage = .waiting
     @Published private(set) var failed = false
+    private var epoch: String?
+    private var highestReceived = 0
+    private var highestPublished = 0
+    private var highestAcknowledged = 0
     private var latest: Cue?
     private var sink: AsyncStream<Cue>.Continuation?
     private var streamID: UUID?
 
-    func receive(token: String, text: String) {
-        guard token.count < 90, !text.isEmpty, text.count <= 420 else { return }
-        let cue = Cue(token: token, text: text)
+    func receive(epoch sourceEpoch: String, sequence: Int, text: String) {
+        guard !sourceEpoch.isEmpty, sourceEpoch.count < 90, sequence > 0,
+              !text.isEmpty, text.count <= 420 else { return }
+        if epoch != sourceEpoch {
+            clearPlayback()
+            epoch = sourceEpoch
+        }
+        guard sequence > highestReceived else { return }
+        highestReceived = sequence
+        let frame = Frame(epoch: sourceEpoch, sequence: sequence, text: text)
+        let cue = Cue(frame: frame, receivedAt: ProcessInfo.processInfo.systemUptime)
         latest = cue
+        if stage == .waiting { stage = .captured }
         sink?.yield(cue)
+    }
+
+    func invalidate(epoch sourceEpoch: String) {
+        guard epoch == sourceEpoch else { return }
+        clearPlayback()
+    }
+
+    func acknowledge(_ frame: Frame, accepted: Bool, bridgeFailed: Bool) {
+        guard epoch == frame.epoch, frame.sequence > highestAcknowledged else { return }
+        highestAcknowledged = frame.sequence
+        let updated: Stage = bridgeFailed ? .bridgeError : (accepted ? .displayed : .missed)
+        if stage != updated { stage = updated }
     }
 
     @available(iOS 18.0, *)
@@ -42,30 +79,45 @@ final class LocalCaptions: ObservableObject {
             failed = false
             for await cue in stream {
                 guard !Task.isCancelled, streamID == id else { return }
+                let frame = cue.frame
+                let maxAge: TimeInterval = 1.5
+                guard epoch == frame.epoch, frame.sequence > highestPublished,
+                      ProcessInfo.processInfo.systemUptime - cue.receivedAt <= maxAge else { continue }
                 let result: String
-                if let cached = cache[cue.text] {
+                if let cached = cache[frame.text] {
                     result = cached
                 } else {
-                    result = try await session.translate(cue.text).targetText
+                    result = try await session.translate(frame.text).targetText
                     if cache.count >= 100 { cache.removeAll(keepingCapacity: true) }
-                    cache[cue.text] = result
+                    cache[frame.text] = result
                 }
                 guard !Task.isCancelled, streamID == id else { return }
-                if latest?.token == cue.token {
-                    rendered = Rendered(token: cue.token, text: result)
-                }
+                guard epoch == frame.epoch, frame.sequence > highestPublished,
+                      ProcessInfo.processInfo.systemUptime - cue.receivedAt <= maxAge else { continue }
+                highestPublished = frame.sequence
+                if stage != .displayed && stage != .translated { stage = .translated }
+                rendered = Frame(epoch: frame.epoch, sequence: frame.sequence, text: result)
             }
         } catch {
             if !Task.isCancelled, streamID == id { failed = true }
         }
     }
 
+    private func clearPlayback() {
+        epoch = nil
+        highestReceived = 0
+        highestPublished = 0
+        highestAcknowledged = 0
+        latest = nil
+        if rendered != nil { rendered = nil }
+        if stage != .waiting { stage = .waiting }
+    }
+
     func reset() {
         sink?.finish()
         sink = nil
         streamID = nil
-        latest = nil
-        rendered = nil
+        clearPlayback()
         failed = false
     }
 }
