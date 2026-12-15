@@ -1,7 +1,7 @@
 # Manual runs only. This smoke test does not verify playback captions.
 workflows:
   russiantube-private-ipa:
-    name: RussianTube UI smoke and unsigned IPA
+    name: RussianTube local captions prototype and unsigned IPA
     instance_type: mac_mini_m2
     max_build_duration: 45
     environment:
@@ -24,8 +24,10 @@ workflows:
               platform: iOS
               sources:
                 - path: RussianTube
-                  excludes: [AutoRussianCaptions.js]
+                  excludes: [AutoRussianCaptions.js, LocalRussianCaptions.js]
                 - path: RussianTube/AutoRussianCaptions.js
+                  buildPhase: resources
+                - path: RussianTube/LocalRussianCaptions.js
                   buildPhase: resources
               settings:
                 base:
@@ -76,13 +78,28 @@ workflows:
           import WebKit
           
           struct ContentView: View {
+              @AppStorage("localRussianCaptions") private var wantsLocalRussian = false
+              @StateObject private var local = LocalCaptions()
+
+              private var enabled: Bool {
+                  guard #available(iOS 18.0, *) else { return false }
+                  return wantsLocalRussian && currentWatchURL != nil &&
+                      !ProcessInfo.processInfo.arguments.contains("--ui-test-offline")
+              }
+              var body: some View {
+                  if #available(iOS 18.0, *) {
+                      interface.modifier(CaptionTranslationTask(enabled: enabled, captions: local))
+                  } else {
+                      interface
+                  }
+              }
               @State private var showSearch = false
               @State private var showCaptions = false
               @State private var currentWatchURL: URL?
               @State private var query = ""
               @State private var searchRequest: SearchRequest?
           
-              var body: some View {
+              private var interface: some View {
                   VStack(spacing: 0) {
                       HStack {
                           Button {
@@ -94,6 +111,17 @@ workflows:
                           }
                           .accessibilityIdentifier("youtube-captions")
                           Spacer()
+                          if #available(iOS 18.0, *) {
+                              Button {
+                                  wantsLocalRussian.toggle()
+                                  if !wantsLocalRussian { local.reset() }
+                              } label: {
+                                  Text(wantsLocalRussian ? "РУС ✓" : "РУС")
+                                      .frame(minWidth: 44, minHeight: 44)
+                              }
+                              .accessibilityLabel(wantsLocalRussian ? "Выключить русский перевод" : "Включить русский перевод")
+                              .accessibilityIdentifier("youtube-local-russian")
+                          }
                           Button {
                               showSearch = true
                           } label: {
@@ -105,7 +133,19 @@ workflows:
                       }
                       .background(Color.black)
           
-                      YouTubeBrowser(searchRequest: searchRequest) { currentWatchURL = $0 }
+                      if local.failed && enabled {
+                          Text("Перевод недоступен. Исходные субтитры не скрыты.")
+                              .font(.footnote)
+                              .padding(6)
+                              .accessibilityIdentifier("local-russian-error")
+                      }
+                      YouTubeBrowser(searchRequest: searchRequest, enabled: enabled, local: local) { url in
+                          if currentWatchURL != url {
+                              // Keep the installed translation session for direct video-to-video moves.
+                              if url == nil { local.reset() }
+                              currentWatchURL = url
+                          }
+                      }
                   }
                   .background(Color.black.ignoresSafeArea())
                   .sheet(isPresented: $showCaptions) {
@@ -133,9 +173,9 @@ workflows:
                   NavigationStack {
                       ScrollView {
                           VStack(alignment: .leading, spacing: 16) {
-                              Text("RussianTube пробует включить русские субтитры автоматически. Вручную: ⚙ → Субтитры → Автоперевод → Русский.")
+                              Text("Кнопка «РУС» включает перевод английских реплик внутри приложения. При первом запуске iPhone может попросить загрузить языки. Если перевод недоступен, исходные субтитры остаются.")
                                   .accessibilityIdentifier("captions-steps")
-                              Text("Если пункта «Автоперевод» нет, попробуй открыть тот же ролик на сайте YouTube. YouTube может не показывать перевод для некоторых видео.")
+                              Text("Если у ролика нет английских или русских субтитров, приложение не может их перевести.")
                                   .foregroundStyle(.secondary)
                               if let watchURL {
                                   Button {
@@ -200,9 +240,41 @@ workflows:
           
           struct YouTubeBrowser: UIViewRepresentable {
               let searchRequest: SearchRequest?
+              let enabled: Bool
+              @ObservedObject var local: LocalCaptions
               let onWatchURLChange: (URL?) -> Void
           
-              final class Coordinator: NSObject, WKNavigationDelegate {
+              final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+                  weak var local: LocalCaptions?
+                  var enabled = false
+                  var lastToken: String?
+
+                  func sync(_ view: WKWebView, force: Bool = false) {
+                      if force { lastToken = nil }
+                      let value = enabled ? "true" : "false"
+                      view.evaluateJavaScript("window.rtLocalRussian?.setEnabled(\(value))")
+                      guard enabled, let translation = local?.rendered,
+                            lastToken != translation.token else { return }
+                      lastToken = translation.token
+                      view.callAsyncJavaScript(
+                          "return window.rtLocalRussian?.render(token, text) ?? false",
+                          arguments: ["token": translation.token, "text": translation.text],
+                          in: nil, in: .page, completionHandler: nil
+                      )
+                  }
+
+                  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                      sync(webView, force: true)
+                  }
+
+                  func userContentController(_ controller: WKUserContentController,
+                                             didReceive message: WKScriptMessage) {
+                      guard enabled, message.name == "localRussianCue", message.frameInfo.isMainFrame,
+                            let url = message.webView?.url, YouTubeBrowser.canonicalWatchURL(url) != nil,
+                            let payload = message.body as? [String: String],
+                            let token = payload["token"], let text = payload["text"] else { return }
+                      local?.receive(token: token, text: text)
+                  }
                   var lastSearchID: UUID?
                   var urlObservation: NSKeyValueObservation?
                   var onWatchURLChange: (URL?) -> Void
@@ -233,8 +305,9 @@ workflows:
                   configuration.defaultWebpagePreferences.preferredContentMode = .mobile
           
                   if !ProcessInfo.processInfo.arguments.contains("--ui-test-offline"),
-                     let url = Bundle.main.url(forResource: "AutoRussianCaptions", withExtension: "js"),
+                     let url = Bundle.main.url(forResource: "LocalRussianCaptions", withExtension: "js"),
                      let source = try? String(contentsOf: url, encoding: .utf8) {
+                      configuration.userContentController.add(context.coordinator, name: "localRussianCue")
                       configuration.userContentController.addUserScript(WKUserScript(
                           source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
                   }
@@ -245,6 +318,7 @@ workflows:
                   webView.scrollView.backgroundColor = .black
                   webView.allowsBackForwardNavigationGestures = true
                   webView.navigationDelegate = context.coordinator
+                  context.coordinator.local = local
                   context.coordinator.urlObservation = webView.observe(\.url, options: [.new]) { [weak coordinator = context.coordinator] view, _ in
                       let watchURL = view.url.flatMap(Self.canonicalWatchURL)
                       DispatchQueue.main.async {
@@ -267,12 +341,20 @@ workflows:
           
               func updateUIView(_ webView: WKWebView, context: Context) {
                   context.coordinator.onWatchURLChange = onWatchURLChange
+                  if context.coordinator.enabled != enabled { context.coordinator.lastToken = nil }
+                  context.coordinator.enabled = enabled
+                  context.coordinator.sync(webView)
                   guard let searchRequest,
                         context.coordinator.lastSearchID != searchRequest.id else { return }
                   context.coordinator.lastSearchID = searchRequest.id
                   Self.load(path: "/results", query: searchRequest.query, in: webView)
               }
           
+              static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+                  webView.configuration.userContentController.removeScriptMessageHandler(forName: "localRussianCue")
+                  coordinator.urlObservation?.invalidate()
+              }
+
               private static func canonicalWatchURL(_ url: URL) -> URL? {
                   guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
                         parts.scheme == "https",
@@ -381,7 +463,7 @@ workflows:
       - name: Test automatic subtitle selection
         script: |
           set -euo pipefail
-          node --test Tests/test-auto-captions.cjs
+          node --test Tests/test-auto-captions.cjs Tests/test-local-captions.cjs
       - name: Install XcodeGen and generate project
         script: |
           set -euo pipefail
@@ -466,7 +548,7 @@ workflows:
           export RUNNER_TEMP="${TMPDIR:-/tmp}"
           /usr/libexec/PlistBuddy -c 'Print :UILaunchScreen' build/Build/Products/Release-iphoneos/RussianTube.app/Info.plist
           test -f build/Build/Products/Release-iphoneos/RussianTube.app/Assets.car
-          cmp RussianTube/AutoRussianCaptions.js build/Build/Products/Release-iphoneos/RussianTube.app/AutoRussianCaptions.js
+          cmp RussianTube/LocalRussianCaptions.js build/Build/Products/Release-iphoneos/RussianTube.app/LocalRussianCaptions.js
           python3 - <<'PY'
           from pathlib import Path
           import plistlib
