@@ -3,8 +3,8 @@
     if (location.protocol !== 'https:' ||
         !['youtube.com', 'm.youtube.com', 'www.youtube.com'].includes(location.hostname)) return;
     const watchID = () => {
-        if (location.pathname !== '/watch') return null;
-        const id = new URLSearchParams(location.search).get('v');
+        const short = location.pathname.match(/^\/shorts\/([\w-]{11})\/?$/);
+        const id = short?.[1] || (location.pathname === '/watch' ? new URLSearchParams(location.search).get('v') : null);
         return /^[\w-]{11}$/.test(id || '') ? id : null;
     };
     const normalize = s => (s || '').replace(/[\s\u200e\u200f]+/g, ' ').trim();
@@ -19,9 +19,12 @@
     const rowsSelector = '.ytp-menuitem,[role="menuitem"],[role="menuitemradio"],' +
         'ytm-menu-popup-renderer button,ytm-menu-item button,ytm-menu-item[role="button"]';
     const MAX_LAG_MS = 1500;
-    const DISPLAY_MS = 1500;
+    const DISPLAY_MS = 1900;
+    const MIN_REPLACE_MS = 600;
+    const isShorts = () => location.pathname.startsWith('/shorts/');
     let job = null, enabled = false, scope = null, serial = 0, generation = 0;
-    let overlay = null, overlayUntil = 0, lastShown = 0, lastText = '';
+    let overlay = null, overlayUntil = 0, lastShown = 0, lastText = '', lastPaint = -Infinity;
+    let previousSource = null, lastShortCard = null, heldFrame = null;
     const pending = new Map();
     const page = String(Date.now()) + '-' + Math.random().toString(36).slice(2);
     const epoch = () => page + ':' + generation;
@@ -34,12 +37,37 @@
     const reset = () => {
         if (scope) send({kind: 'reset', epoch: epoch()});
         scope = null;
+        lastPaint = -Infinity;
+        heldFrame = null;
         generation++;
         pending.clear();
         lastText = '';
         clear();
     };
+    const shortsRoot = 'ytd-reel-video-renderer,ytm-reel-video-renderer,ytm-shorts-player-renderer,ytm-shorts-video-renderer';
+    const feedVisibility = video => {
+        if (!video.getBoundingClientRect) return 0;
+        const r = video.getBoundingClientRect();
+        const width = window.innerWidth, height = window.innerHeight;
+        if (!(r.width > 0 && r.height > 0 && width > 0 && height > 0)) return 0;
+        const h = Math.max(0, Math.min(height,r.bottom) - Math.max(0,r.top));
+        const w = Math.max(0, Math.min(width,r.right) - Math.max(0,r.left));
+        if (h * w < Math.min(r.width,width) * Math.min(r.height,height) * 0.6) return 0;
+        return h * w * (video.paused === false ? 2 : 1);
+    };
     const players = () => {
+        if (isShorts()) {
+            return [...document.querySelectorAll(shortsRoot)].flatMap(card => {
+                if (!visible(card)) return [];
+                const root = card.querySelector('#movie_player,.html5-video-player,ytm-player') || card;
+                const video = [...root.querySelectorAll('video')].filter(visible)
+                    .sort((a,b) => feedVisibility(b) - feedVisibility(a))[0];
+                const score = video ? feedVisibility(video) : 0;
+                const explicit = card.getAttribute('video-id') || card.getAttribute('data-video-id');
+                return score > 0 && (!explicit || explicit === watchID())
+                    ? [{root, mobile: card, video, score}] : [];
+            }).sort((a,b) => b.score - a.score).slice(0,1);
+        }
         const desktop = document.querySelector('#movie_player');
         const mobile = document.querySelector('ytm-player, #player-container-id, #player-container');
         return [...new Set([desktop, mobile])].flatMap(root => {
@@ -51,13 +79,24 @@
     const adPlaying = root => root?.classList.contains('ad-showing') ||
         root?.classList.contains('ad-interrupting');
     const capture = player => {
-        const lines = [...player.root.querySelectorAll('.ytp-caption-segment')].filter(painted);
-        const text = normalize(lines.map(label).join(' '));
+        let lines = [...player.root.querySelectorAll('.ytp-caption-segment')].filter(painted);
+        if (!lines.length && isShorts() && player.mobile !== player.root) {
+            lines = [...player.mobile.querySelectorAll('.ytp-caption-segment')].filter(visible);
+        }
+        const renderedTrack = [...(player.video.textTracks || [])].find(track =>
+            track.mode === 'showing' && /^en(?:-|$)/i.test(track.language || ''));
+        const domText = normalize(lines.map(label).join(' '));
+        const visibleText = domText ||
+            [...(renderedTrack?.activeCues || [])].map(cue => (cue.text || '').replace(/<[^>]*>/g, '')).join(' ');
+        const text = normalize(visibleText);
         return /[a-z]{2}/i.test(text) && !/[а-яё]/i.test(text) && text.length <= 420 ? text : '';
     };
     const sync = () => {
         const now = Date.now();
-        if (overlay && now >= overlayUntil) clear();
+        if (overlay && now >= overlayUntil && overlay.style.visibility !== 'hidden') {
+            overlay.style.visibility = 'hidden';
+            overlay.firstChild.textContent = '';
+        }
         for (const [seq, item] of pending) {
             if (now - item.at > MAX_LAG_MS) pending.delete(seq);
         }
@@ -69,10 +108,27 @@
         const chosen = matched.find(x => x.text) ||
             matched.find(x => x.player.root === scope?.root) || matched[0];
         if (!chosen) { if (scope) reset(); return; }
-        const {player: {root, video}, text} = chosen;
-        if (!scope || scope.id !== id || scope.root !== root || scope.video !== video) {
+        const {player: {root, video, mobile}, text} = chosen;
+        if (isShorts()) {
+            if (lastShortCard?.id === id && lastShortCard.card !== mobile) {
+                if (scope) reset();
+                return; // A feed swipe can switch the player before the URL changes.
+            }
+            lastShortCard = {id, card: mobile};
+        } else {
+            lastShortCard = null;
+        }
+        const media = isShorts() ? (video.currentSrc || '') : '';
+        if (!scope || scope.id !== id || scope.root !== root || scope.video !== video || scope.media !== media) {
             reset();
-            scope = {id, root, video};
+            scope = {id, root, video, media};
+        }
+        if (isShorts() && previousSource?.id !== id && previousSource?.text === text) return;
+        if (text) previousSource = {id, text};
+        if (heldFrame && now - lastPaint >= MIN_REPLACE_MS) {
+            const item = heldFrame;
+            heldFrame = null;
+            window.rtLocalRussian.render(item.sourceEpoch, item.seq, item.translated, true);
         }
         if (text === lastText) return;
         lastText = text;
@@ -86,31 +142,45 @@
         setEnabled(value) {
             if (enabled === value) return;
             enabled = value;
+            previousSource = null;
+            lastShortCard = null;
             reset();
             if (job) finish(job);
             job = null;
         },
-        render(sourceEpoch, seq, translated) {
-            sync();
+        render(sourceEpoch, seq, translated, alreadySynced = false) {
+            if (!alreadySynced) sync();
             const source = pending.get(seq);
             if (!scope || epoch() !== sourceEpoch || !Number.isSafeInteger(seq) ||
                 seq <= lastShown || !source || typeof translated !== 'string' ||
                 !/[а-яё]/i.test(translated) || translated.length > 850) return false;
+            const now = Date.now();
+            if (overlay && overlay.style.visibility !== 'hidden' && now - lastPaint < MIN_REPLACE_MS) {
+                if (!heldFrame || seq > heldFrame.seq) heldFrame = {sourceEpoch, seq, translated};
+                return 'held';
+            }
             lastShown = seq;
             for (const previous of pending.keys()) if (previous <= seq) pending.delete(previous);
-            clear();
-            // The original remains visible; show Russian above it, including when a result lags.
-            overlay = document.createElement('div');
-            overlay.setAttribute('role', 'presentation');
-            Object.assign(overlay.style, {position:'absolute', left:'8%', right:'8%', top:'9%',
-                pointerEvents:'none', zIndex:'70', textAlign:'center', color:'white'});
-            const span = document.createElement('span');
-            Object.assign(span.style, {background:'rgba(0,0,0,.85)', padding:'.12em .25em',
-                font:'600 clamp(14px, 3.8vw, 30px) system-ui', whiteSpace:'pre-wrap'});
-            span.textContent = translated;
-            overlay.appendChild(span);
-            scope.root.appendChild(overlay);
-            overlayUntil = Date.now() + DISPLAY_MS;
+            if (!overlay) {
+                overlay = document.createElement('div');
+                overlay.setAttribute('role', 'presentation');
+                overlay.setAttribute('aria-hidden', 'true');
+                Object.assign(overlay.style, {position:'absolute', left:'8%', right:isShorts()?'18%':'8%',
+                    bottom:isShorts()?'max(23%, 6rem)':'max(20%, 4.5rem)',
+                    top:'auto', pointerEvents:'none', zIndex:'70', textAlign:'left',
+                    color:'white', boxSizing:'border-box', overflow:'hidden',
+                    background:'rgba(0,0,0,.85)', borderRadius:'6px', padding:'0 .35em',
+                    font:'600 clamp(14px, 3.8vw, 28px)/1.24 system-ui', height:'2.48em'});
+                const lines = document.createElement('span');
+                Object.assign(lines.style, {display:'-webkit-box', webkitBoxOrient:'vertical',
+                    webkitLineClamp:'2', overflow:'hidden', overflowWrap:'anywhere'});
+                overlay.appendChild(lines);
+                scope.root.appendChild(overlay);
+            }
+            overlay.firstChild.textContent = normalize(translated);
+            overlay.style.visibility = 'visible';
+            overlayUntil = now + DISPLAY_MS;
+            lastPaint = now;
             return true;
         }
     };
@@ -187,7 +257,9 @@
             }
         }
     }
-    document.addEventListener('seeking', reset, true);
+    document.addEventListener('seeking', event => {
+        if (!scope || !event?.target || event.target === scope.video) reset();
+    }, true);
     document.addEventListener('visibilitychange', sync, true);
     setInterval(sync, 120);
     setInterval(tick, 300);

@@ -93,6 +93,7 @@ workflows:
                       interface
                   }
               }
+              @State private var desktopMode = false
               @State private var showSearch = false
               @State private var showCaptions = false
               @State private var currentWatchURL: URL?
@@ -123,6 +124,14 @@ workflows:
                               .accessibilityIdentifier("youtube-local-russian")
                           }
                           Button {
+                              desktopMode.toggle()
+                          } label: {
+                              Image(systemName: desktopMode ? "iphone" : "desktopcomputer")
+                                  .frame(minWidth: 44, minHeight: 44)
+                          }
+                          .accessibilityLabel(desktopMode ? "Вернуться к мобильной версии" : "Версия для ПК")
+                          .accessibilityIdentifier("youtube-desktop-mode")
+                          Button {
                               showSearch = true
                           } label: {
                               Label("Поиск", systemImage: "magnifyingglass")
@@ -139,7 +148,7 @@ workflows:
                               .padding(6)
                               .accessibilityIdentifier("local-russian-error")
                       }
-                      YouTubeBrowser(searchRequest: searchRequest, enabled: enabled, local: local) { url in
+                      YouTubeBrowser(searchRequest: searchRequest, enabled: enabled, desktopMode: desktopMode, local: local) { url in
                           if currentWatchURL != url {
                               // Keep the installed translation session for direct video-to-video moves.
                               if url == nil { local.reset() }
@@ -176,7 +185,7 @@ workflows:
                   NavigationStack {
                       ScrollView {
                           VStack(alignment: .leading, spacing: 16) {
-                              Text("Кнопка «РУС» включает русский перевод в верхней части плеера. Исходные английские субтитры остаются внизу. При первом запуске iPhone может попросить загрузить языки.")
+                              Text("Кнопка «РУС» включает русский перевод в устойчивом блоке ближе к низу плеера. Исходные субтитры остаются включёнными. При первом запуске iPhone может попросить загрузить языки.")
                                   .accessibilityIdentifier("captions-steps")
                               if localRequested {
                                   Text("Перевод: " + (local.failed ? "Перевод Apple недоступен" : local.stage.rawValue))
@@ -250,12 +259,14 @@ workflows:
           struct YouTubeBrowser: UIViewRepresentable {
               let searchRequest: SearchRequest?
               let enabled: Bool
+              let desktopMode: Bool
               @ObservedObject var local: LocalCaptions
               let onWatchURLChange: (URL?) -> Void
           
               final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
                   weak var local: LocalCaptions?
                   var enabled = false
+                  var desktopMode = false
                   var lastFrameKey: String?
 
                   func sync(_ view: WKWebView, force: Bool = false) {
@@ -274,6 +285,7 @@ workflows:
                       ) { [weak self] result in
                           switch result {
                           case .success(let value):
+                              if (value as? String) == "held" { return }
                               self?.local?.acknowledge(translation, accepted: (value as? Bool) == true,
                                                        bridgeFailed: false)
                           case .failure:
@@ -309,14 +321,16 @@ workflows:
                   }
           
                   func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                               decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                               preferences: WKWebpagePreferences,
+                               decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+                      preferences.preferredContentMode = desktopMode ? .desktop : .mobile
                       guard isOffline, let url = action.request.url,
                             let watchURL = YouTubeBrowser.canonicalWatchURL(url) else {
-                          decisionHandler(.allow)
+                          decisionHandler(.allow, preferences)
                           return
                       }
                       onWatchURLChange(watchURL)
-                      decisionHandler(.cancel)
+                      decisionHandler(.cancel, preferences)
                   }
               }
           
@@ -342,6 +356,7 @@ workflows:
                   webView.scrollView.backgroundColor = .black
                   webView.allowsBackForwardNavigationGestures = true
                   webView.navigationDelegate = context.coordinator
+                  context.coordinator.desktopMode = desktopMode
                   context.coordinator.local = local
                   context.coordinator.urlObservation = webView.observe(\.url, options: [.new]) { [weak coordinator = context.coordinator] view, _ in
                       let watchURL = view.url.flatMap(Self.canonicalWatchURL)
@@ -355,10 +370,11 @@ workflows:
                       <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
                       <body><h1>RussianTube UI fixture</h1>
                       <a href="https://m.youtube.com/watch?v=Gvhu1lX0UDw&amp;list=unrelated">Открыть тестовое видео</a>
+                      <a href="https://m.youtube.com/shorts/otherVideo1">Открыть тестовый Shorts</a>
                       </body>
                       """, baseURL: nil)
                   } else {
-                      Self.load(path: "/", query: nil, in: webView)
+                      Self.load(path: "/", query: nil, desktopMode: desktopMode, in: webView)
                   }
                   return webView
               }
@@ -368,10 +384,24 @@ workflows:
                   if context.coordinator.enabled != enabled { context.coordinator.lastFrameKey = nil }
                   context.coordinator.enabled = enabled
                   context.coordinator.sync(webView)
+                  if context.coordinator.desktopMode != desktopMode {
+                      context.coordinator.desktopMode = desktopMode
+                      if !ProcessInfo.processInfo.arguments.contains("--ui-test-offline") {
+                          let current = webView.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+                          if var route = current, route.scheme == "https",
+                             let host = route.host, ["youtube.com", "www.youtube.com", "m.youtube.com"].contains(host) {
+                              route.host = desktopMode ? "www.youtube.com" : "m.youtube.com"
+                              if let url = route.url { webView.load(URLRequest(url: url)) }
+                          } else {
+                              Self.load(path: "/", query: nil, desktopMode: desktopMode, in: webView)
+                          }
+                      }
+                      return
+                  }
                   guard let searchRequest,
                         context.coordinator.lastSearchID != searchRequest.id else { return }
                   context.coordinator.lastSearchID = searchRequest.id
-                  Self.load(path: "/results", query: searchRequest.query, in: webView)
+                  Self.load(path: "/results", query: searchRequest.query, desktopMode: desktopMode, in: webView)
               }
           
               static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
@@ -385,7 +415,11 @@ workflows:
                         let host = parts.host?.lowercased(),
                         ["www.youtube.com", "m.youtube.com", "youtube.com", "youtu.be"].contains(host) else { return nil }
                   let candidate: String?
-                  if host == "youtu.be" {
+                  let segments = parts.path.split(separator: "/")
+                  let isShort = host != "youtu.be" && segments.count == 2 && segments[0] == "shorts"
+                  if isShort {
+                      candidate = String(segments[1])
+                  } else if host == "youtu.be" {
                       candidate = parts.path.split(separator: "/").count == 1
                           ? parts.path.split(separator: "/").first.map(String.init) : nil
                   } else if parts.path == "/watch" {
@@ -397,15 +431,15 @@ workflows:
                   var canonical = URLComponents()
                   canonical.scheme = "https"
                   canonical.host = "www.youtube.com"
-                  canonical.path = "/watch"
-                  canonical.queryItems = [URLQueryItem(name: "v", value: videoID)]
+                  canonical.path = isShort ? "/shorts/\(videoID)" : "/watch"
+                  if !isShort { canonical.queryItems = [URLQueryItem(name: "v", value: videoID)] }
                   return canonical.url
               }
           
-              private static func load(path: String, query: String?, in webView: WKWebView) {
+              private static func load(path: String, query: String?, desktopMode: Bool, in webView: WKWebView) {
                   var components = URLComponents()
                   components.scheme = "https"
-                  components.host = "m.youtube.com"
+                  components.host = desktopMode ? "www.youtube.com" : "m.youtube.com"
                   components.path = path
                   components.queryItems = [URLQueryItem(name: "hl", value: "ru")]
                   if let query {
@@ -467,6 +501,31 @@ workflows:
                   XCTAssertFalse(app.staticTexts["captions-select-video"].exists)
               }
           
+              func testShortsRouteRecognizedForCaptionHelp() {
+                  let app = XCUIApplication()
+                  app.launchArguments = ["--ui-test-offline"]
+                  app.launch()
+                  let fixture = app.links["Открыть тестовый Shorts"]
+                  XCTAssertTrue(fixture.waitForExistence(timeout: 10))
+                  fixture.tap()
+                  app.buttons["youtube-captions"].tap()
+                  XCTAssertTrue(app.buttons["captions-open-video"].waitForExistence(timeout: 8))
+              }
+
+              func testDesktopModeCanReturnToMobileOnSameScreen() {
+                  let app = XCUIApplication()
+                  app.launchArguments = ["--ui-test-offline"]
+                  app.launch()
+                  let mode = app.buttons["youtube-desktop-mode"]
+                  XCTAssertTrue(mode.waitForExistence(timeout: 10))
+                  XCTAssertEqual(mode.label, "Версия для ПК")
+                  mode.tap()
+                  XCTAssertEqual(mode.label, "Вернуться к мобильной версии")
+                  mode.tap()
+                  XCTAssertEqual(mode.label, "Версия для ПК")
+                  XCTAssertTrue(app.buttons["youtube-search"].isHittable)
+              }
+
               private func assertSearchCanOpen(in app: XCUIApplication) {
                   let button = app.buttons["youtube-search"]
                   XCTAssertTrue(button.waitForExistence(timeout: 10))
