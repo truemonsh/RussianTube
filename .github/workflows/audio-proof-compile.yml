@@ -1,0 +1,52 @@
+name: RussianTube audio proof compile
+on:
+  push:
+    branches: [dot/russiantube-audio-proof]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Generate existing app sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          ruby -ryaml -e 'puts YAML.safe_load(File.read("codemagic.yaml")).fetch("workflows").fetch("russiantube-private-ipa").fetch("scripts").first.fetch("script")' > "$RUNNER_TEMP/generate.sh"
+          bash -n "$RUNNER_TEMP/generate.sh"
+          bash "$RUNNER_TEMP/generate.sh"
+          grep -q 'sound-translation-toggle' RussianTube/ContentView.swift
+          test -f RussianTube/SoundCaptions.swift
+      - name: Generate Xcode project with pinned XcodeGen
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Intel Homebrew has no current bottle for this tool. Use the
+          # upstream universal release for the identical pinned version.
+          tool_dir="$(mktemp -d "$RUNNER_TEMP/xcodegen.XXXXXX")"
+          archive="$tool_dir/xcodegen.zip"
+          curl --fail --location --silent --show-error --retry 2 --retry-max-time 80 \
+            --connect-timeout 15 --max-time 40 --proto '=https' --proto-redir '=https' \
+            'https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip' \
+            --output "$archive"
+          printf '%s  %s\n' 'ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53' "$archive" | shasum -a 256 -c -
+          unzip -q "$archive" -d "$tool_dir"
+          binary="$tool_dir/xcodegen/bin/xcodegen"
+          test -x "$binary"
+          test -f "$tool_dir/xcodegen/share/xcodegen/SettingPresets/Platforms/iOS.yml"
+          lipo "$binary" -verify_arch x86_64
+          "$binary" --version | tee "$tool_dir/version.txt"
+          grep -Eq '(^|[^0-9])2\.49\.0([^0-9]|$)' "$tool_dir/version.txt"
+          "$binary" generate
+
+      - name: Compile iPhone target without signing or packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project RussianTube.xcodeproj -scheme RussianTube -sdk iphoneos \
+            -destination 'generic/platform=iOS' -configuration Debug CODE_SIGNING_ALLOWED=NO build
