@@ -37,6 +37,7 @@ workflows:
                   SWIFT_VERSION: "5.0"
                   TARGETED_DEVICE_FAMILY: "1,2"
                   INFOPLIST_KEY_CFBundleDisplayName: RussianTube
+                  INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "RussianTube распознаёт звук ролика на устройстве, чтобы показать русские субтитры."
                   GENERATE_INFOPLIST_FILE: YES
                   INFOPLIST_KEY_UILaunchScreen_Generation: YES
             RussianTubeUITests:
@@ -80,15 +81,19 @@ workflows:
           struct ContentView: View {
               @AppStorage("localRussianCaptions") private var wantsLocalRussian = false
               @StateObject private var local = LocalCaptions()
+              @StateObject private var sound = SoundCaptions()
+              @Environment(\.scenePhase) private var scenePhase
 
               private var enabled: Bool {
                   guard #available(iOS 18.0, *) else { return false }
-                  return wantsLocalRussian && currentWatchURL != nil &&
+                  return wantsLocalRussian && !sound.active && currentWatchURL != nil &&
                       !ProcessInfo.processInfo.arguments.contains("--ui-test-offline")
               }
               var body: some View {
                   if #available(iOS 18.0, *) {
-                      interface.modifier(CaptionTranslationTask(enabled: enabled, captions: local))
+                      interface
+                          .modifier(CaptionTranslationTask(enabled: enabled, captions: local))
+                          .modifier(CaptionTranslationTask(enabled: sound.active, captions: sound.translation))
                   } else {
                       interface
                   }
@@ -144,6 +149,24 @@ workflows:
                       }
                       .background(Color.black)
           
+                      if #available(iOS 18.0, *), !isOfflineFixture,
+                         currentWatchURL != nil || sound.active || sound.starting {
+                          HStack {
+                              Button(sound.active ? "Выключить перевод со звука" : "Перевод со звука") {
+                                  if sound.active { sound.stop() }
+                                  else { Task { await sound.start() } }
+                              }
+                              .disabled(sound.starting)
+                              .accessibilityIdentifier("sound-translation-toggle")
+                              Spacer()
+                          }
+                          .padding(.horizontal)
+                          .frame(minHeight: 38)
+                          if !sound.status.isEmpty {
+                              Text(sound.status).font(.caption).padding(.horizontal)
+                          }
+                      }
+
                       if local.failed && enabled {
                           Text("Перевод недоступен. Исходные субтитры не скрыты.")
                               .font(.footnote)
@@ -155,10 +178,23 @@ workflows:
                               // Keep the installed translation session for direct video-to-video moves.
                               if url == nil { local.reset() }
                               currentWatchURL = url
+                              if url == nil { sound.stop() }
+                              else { sound.newPlayback() }
+                          }
+                      }
+                      .overlay(alignment: .bottom) {
+                          if sound.active {
+                              SoundCaptionLine(captions: sound.translation)
+                                  .padding(.horizontal, 12)
+                                  .padding(.bottom, 22)
+                                  .allowsHitTesting(false)
                           }
                       }
                   }
                   .background(Color.black.ignoresSafeArea())
+                  .onChange(of: scenePhase) { phase in
+                      if phase == .background { sound.stop() }
+                  }
                   .sheet(isPresented: $showCaptions) {
                       CaptionsHelp(watchURL: currentWatchURL, local: local,
                                    localRequested: wantsLocalRussian)
@@ -176,6 +212,32 @@ workflows:
               }
           }
           
+          struct SoundCaptionLine: View {
+              @ObservedObject var captions: LocalCaptions
+              @State private var visible: String?
+              var body: some View {
+                  Group {
+                      if captions.failed {
+                          Text("Перевод недоступен. Проверь языковые пакеты.")
+                              .font(.footnote)
+                      } else if let visible {
+                          Text(visible)
+                              .font(.system(size: 17, weight: .semibold))
+                              .lineLimit(2, reservesSpace: true)
+                              .multilineTextAlignment(.center)
+                      }
+                  }
+                  .padding(.horizontal, 12)
+                  .foregroundStyle(.white)
+                  .background { if visible != nil || captions.failed { Color.black.opacity(0.86) } }
+                  .task(id: captions.rendered.map { "\($0.epoch):\($0.sequence)" }) {
+                      visible = captions.rendered?.text
+                      try? await Task.sleep(for: .seconds(5))
+                      if !Task.isCancelled { visible = nil }
+                  }
+              }
+          }
+
           struct CaptionsHelp: View {
               let watchURL: URL?
               @ObservedObject var local: LocalCaptions
