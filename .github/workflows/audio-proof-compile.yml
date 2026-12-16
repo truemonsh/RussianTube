@@ -2,6 +2,9 @@ name: RussianTube audio proof compile
 on:
   push:
     branches: [dot/russiantube-audio-proof]
+concurrency:
+  group: russiantube-audio-proof
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -21,6 +24,14 @@ jobs:
           bash "$RUNNER_TEMP/generate.sh"
           grep -q 'sound-translation-toggle' RussianTube/ContentView.swift
           test -f RussianTube/SoundCaptions.swift
+      - name: Exercise translation recovery and stale Shorts cue rejection
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun swiftc -target "$(uname -m)-apple-macosx15.0" -parse-as-library \
+            RussianTube/LocalCaptions.swift Tests/test-local-translation.swift \
+            -o "$RUNNER_TEMP/translation-fixture"
+          "$RUNNER_TEMP/translation-fixture"
       - name: Generate Xcode project with pinned XcodeGen
         timeout-minutes: 5
         shell: bash
