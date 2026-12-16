@@ -93,6 +93,7 @@ workflows:
                       interface
                   }
               }
+              private let isOfflineFixture = ProcessInfo.processInfo.arguments.contains("--ui-test-offline")
               @State private var desktopMode = false
               @State private var showSearch = false
               @State private var showCaptions = false
@@ -111,6 +112,7 @@ workflows:
                                   .frame(minHeight: 44)
                           }
                           .accessibilityIdentifier("youtube-captions")
+                          .accessibilityValue(isOfflineFixture ? (currentWatchURL?.absoluteString ?? "Нет ролика") : "")
                           Spacer()
                           if #available(iOS 18.0, *) {
                               Button {
@@ -324,13 +326,13 @@ workflows:
                                preferences: WKWebpagePreferences,
                                decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
                       preferences.preferredContentMode = desktopMode ? .desktop : .mobile
-                      guard isOffline, let url = action.request.url,
-                            let watchURL = YouTubeBrowser.canonicalWatchURL(url) else {
+                      guard isOffline, let url = action.request.url, url.scheme == "https" else {
                           decisionHandler(.allow, preferences)
                           return
                       }
-                      onWatchURLChange(watchURL)
+                      let route = YouTubeBrowser.canonicalWatchURL(url)
                       decisionHandler(.cancel, preferences)
+                      DispatchQueue.main.async { [weak self] in self?.onWatchURLChange(route) }
                   }
               }
           
@@ -358,22 +360,23 @@ workflows:
                   webView.navigationDelegate = context.coordinator
                   context.coordinator.desktopMode = desktopMode
                   context.coordinator.local = local
-                  context.coordinator.urlObservation = webView.observe(\.url, options: [.new]) { [weak coordinator = context.coordinator] view, _ in
-                      let watchURL = view.url.flatMap(Self.canonicalWatchURL)
-                      DispatchQueue.main.async {
-                          coordinator?.onWatchURLChange(watchURL)
-                      }
-                  }
-          
                   if ProcessInfo.processInfo.arguments.contains("--ui-test-offline") {
-                      webView.loadHTMLString("""
+                      let fixture = ProcessInfo.processInfo.arguments.contains("--ui-test-shorts")
+                          ? ("https://m.youtube.com/shorts/otherVideo1?si=fixture", "Открыть тестовый Shorts")
+                          : ("https://m.youtube.com/watch?v=Gvhu1lX0UDw&amp;list=unrelated", "Открыть тестовое видео")
+                      webView.loadHTMLString(#"""
                       <!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
                       <body><h1>RussianTube UI fixture</h1>
-                      <a href="https://m.youtube.com/watch?v=Gvhu1lX0UDw&amp;list=unrelated">Открыть тестовое видео</a>
-                      <a href="https://m.youtube.com/shorts/otherVideo1">Открыть тестовый Shorts</a>
+                      <a style="display:block;padding:18px;margin:12px;" href="\#(fixture.0)">\#(fixture.1)</a>
                       </body>
-                      """, baseURL: nil)
+                      """#, baseURL: nil)
                   } else {
+                      context.coordinator.urlObservation = webView.observe(\.url, options: [.new]) { [weak coordinator = context.coordinator] view, _ in
+                          let watchURL = view.url.flatMap(Self.canonicalWatchURL)
+                          DispatchQueue.main.async {
+                              coordinator?.onWatchURLChange(watchURL)
+                          }
+                      }
                       Self.load(path: "/", query: nil, desktopMode: desktopMode, in: webView)
                   }
                   return webView
@@ -502,14 +505,26 @@ workflows:
               }
           
               func testShortsRouteRecognizedForCaptionHelp() {
+                  continueAfterFailure = false
+                  XCUIDevice.shared.orientation = .portrait
                   let app = XCUIApplication()
-                  app.launchArguments = ["--ui-test-offline"]
+                  app.launchArguments = ["--ui-test-offline", "--ui-test-shorts"]
                   app.launch()
                   let fixture = app.links["Открыть тестовый Shorts"]
                   XCTAssertTrue(fixture.waitForExistence(timeout: 10))
+                  XCTAssertTrue(fixture.isHittable)
                   fixture.tap()
-                  app.buttons["youtube-captions"].tap()
-                  XCTAssertTrue(app.buttons["captions-open-video"].waitForExistence(timeout: 8))
+
+                  let captionsButton = app.buttons["youtube-captions"]
+                  let expectedURL = "https://www.youtube.com/shorts/otherVideo1"
+                  let canonicalRoute = expectation(for: NSPredicate(format: "value == %@", expectedURL),
+                                                   evaluatedWith: captionsButton)
+                  wait(for: [canonicalRoute], timeout: 12)
+                  captionsButton.tap()
+                  let open = app.buttons["captions-open-video"]
+                  XCTAssertTrue(open.waitForExistence(timeout: 8), "A recognized Short must be openable in the browser")
+                  XCTAssertTrue(open.isHittable)
+                  XCTAssertFalse(app.staticTexts["captions-select-video"].exists)
               }
 
               func testDesktopModeCanReturnToMobileOnSameScreen() {
@@ -608,7 +623,8 @@ workflows:
           python3 rt-ci/run-bounded.py 960 \
             xcodebuild test -project RussianTube.xcodeproj -scheme RussianTube \
               -destination "platform=iOS Simulator,id=$SIM_ID" -destination-timeout 60 \
-              -parallel-testing-enabled NO -derivedDataPath "$RUNNER_TEMP/russiantube-test" \
+              -parallel-testing-enabled NO -collect-test-diagnostics never \
+              -derivedDataPath "$RUNNER_TEMP/russiantube-test" \
               -resultBundlePath "$PWD/rt-ci/RussianTube.xcresult" \
               2>&1 | tee rt-ci/ui-tests.log
       - name: Build unsigned app

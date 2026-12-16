@@ -3,7 +3,7 @@ name: RussianTube local captions QA
 on:
   push:
     branches:
-      - dot/russiantube-shorts-desktop
+      - dot/russiantube-shorts-qa
     paths:
       - .github/workflows/local-captions-ipa.yml
 
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: russiantube-shorts-desktop
+  group: russiantube-shorts-qa
   cancel-in-progress: false
 
 jobs:
@@ -27,7 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git hash-object --no-filters codemagic.yaml)" = 14781519fe007a75922f508fc9af7e48aa91b67e
+          test "$(git hash-object --no-filters codemagic.yaml)" = a19020b552fb7bb79955e3e0383f9ab086c42e75
           test -f RussianTube/LocalCaptions.swift
           test -f RussianTube/LocalRussianCaptions.js
           git rev-parse HEAD
