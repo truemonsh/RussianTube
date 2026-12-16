@@ -7,12 +7,15 @@ import CoreMedia
 private final class AudioPipe: @unchecked Sendable {
     private let lock = NSLock()
     private var request: SFSpeechAudioBufferRecognitionRequest?
-    func set(_ next: SFSpeechAudioBufferRecognitionRequest?) {
+    private var owner: UUID?
+    func set(_ next: SFSpeechAudioBufferRecognitionRequest?, owner: UUID? = nil) {
         lock.lock(); defer { lock.unlock() }
         request = next
+        self.owner = owner
     }
-    func append(_ sample: CMSampleBuffer) {
+    func append(_ sample: CMSampleBuffer, owner: UUID) {
         lock.lock(); defer { lock.unlock() }
+        guard self.owner == owner else { return }
         request?.appendAudioSampleBuffer(sample)
     }
 }
@@ -33,6 +36,7 @@ final class SoundCaptions: ObservableObject {
     private var watchdog: Task<Void, Never>?
     private var requestID = UUID()
     private var captureID = UUID()
+    private var displayedEpoch: String?
     private var sequence = 0
     private var consumed = -Double.infinity
     private var receivedWords = false
@@ -53,6 +57,7 @@ final class SoundCaptions: ObservableObject {
         guard id == captureID else { starting = false; return }
         guard permission == .authorized, speech?.supportsOnDeviceRecognition == true,
               speech?.isAvailable == true else {
+            starting = false
             stop("Локальное распознавание английского недоступно. Проверь разрешение «Распознавание речи».")
             return
         }
@@ -67,7 +72,7 @@ final class SoundCaptions: ObservableObject {
                     self.stop("Захват звука прервался. Попробуй снова.")
                 }
             } else if type == .audioApp {
-                pipe.append(buffer)
+                pipe.append(buffer, owner: id)
             }
         }, completionHandler: { [weak self] error in
             Task { @MainActor [weak self] in
@@ -91,7 +96,8 @@ final class SoundCaptions: ObservableObject {
 
     func newPlayback() {
         guard active else { return }
-        translation.invalidate(epoch: requestID.uuidString)
+        if let displayedEpoch { translation.invalidate(epoch: displayedEpoch) }
+        displayedEpoch = nil
         receivedWords = false
         status = "Слушаю английскую речь…"
         renewRecognition()
@@ -131,6 +137,7 @@ final class SoundCaptions: ObservableObject {
                         self.receivedWords = true
                         self.status = "Перевожу звук"
                         let english = String(ready.map(\.substring).joined(separator: " ").prefix(420))
+                        self.displayedEpoch = id.uuidString
                         self.translation.receive(epoch: id.uuidString, sequence: self.sequence, text: english)
                     }
                 }
@@ -141,7 +148,7 @@ final class SoundCaptions: ObservableObject {
                 }
             }
         }
-        pipe.set(request)
+        pipe.set(request, owner: captureID)
         rotation = Task { [weak self] in
             try? await Task.sleep(for: .seconds(40))
             guard !Task.isCancelled, let self, self.active, self.requestID == id else { return }
@@ -159,11 +166,14 @@ final class SoundCaptions: ObservableObject {
         task?.cancel()
         task = nil
         translation.reset()
+        displayedEpoch = nil
         if capturing {
             capturing = false
-            recorder.stopCapture { _ in }
+            starting = true
+            recorder.stopCapture { [weak self] _ in
+                Task { @MainActor [weak self] in self?.starting = false }
+            }
         }
-        // When startCapture is awaiting iOS consent, its completion shuts down any late capture.
-        
+        // If iOS consent is still pending, startCapture completion shuts down any late capture.
     }
 }
