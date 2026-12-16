@@ -1,0 +1,96 @@
+name: RussianTube local captions QA
+
+on:
+  push:
+    branches:
+      - dot/russiantube-local-package
+    paths:
+      - .github/workflows/local-captions-ipa.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: russiantube-local-package
+  cancel-in-progress: false
+
+jobs:
+  verify-and-package:
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Extract reviewed Codemagic build steps
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git hash-object --no-filters codemagic.yaml)" = e79b803b692af810f5c20cf51d7da5695d07ce36
+          test -f RussianTube/LocalCaptions.swift
+          test -f RussianTube/LocalRussianCaptions.js
+          git rev-parse HEAD
+          xcodebuild -version
+          node --version
+          ruby -ryaml -rfileutils - <<'RUBY'
+          steps = YAML.safe_load(File.read("codemagic.yaml")).fetch("workflows")
+                      .fetch("russiantube-private-ipa").fetch("scripts")
+          expected = [
+            "Generate app and simulator fixtures",
+            "Test automatic subtitle selection",
+            "Install XcodeGen and generate project",
+            "Verify search and documented subtitle fallback",
+            "Build unsigned app",
+            "Package and verify IPA"
+          ]
+          abort "Unexpected Codemagic build step list" unless steps.map { |s| s.fetch("name") } == expected
+          dir = File.join(ENV.fetch("RUNNER_TEMP"), "russiantube-codemagic")
+          FileUtils.mkdir_p(dir)
+          steps.each_with_index do |step, index|
+            File.write(File.join(dir, "#{index}.sh"), step.fetch("script"))
+          end
+          RUBY
+          for script in "$RUNNER_TEMP"/russiantube-codemagic/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Generate the prototype app and fixtures
+        run: bash "$RUNNER_TEMP/russiantube-codemagic/0.sh"
+
+      - name: Test caption fixtures
+        run: bash "$RUNNER_TEMP/russiantube-codemagic/1.sh"
+
+      - name: Generate Xcode project
+        timeout-minutes: 12
+        run: bash "$RUNNER_TEMP/russiantube-codemagic/2.sh"
+
+      - name: Run simulator UI gate
+        timeout-minutes: 32
+        run: bash "$RUNNER_TEMP/russiantube-codemagic/3.sh"
+
+      - name: Retain simulator diagnostics
+        if: always()
+        timeout-minutes: 4
+        uses: actions/upload-artifact@v4
+        with:
+          name: RussianTube-local-simulator-diagnostics
+          path: rt-ci/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Build unsigned device app
+        timeout-minutes: 8
+        run: bash "$RUNNER_TEMP/russiantube-codemagic/4.sh"
+
+      - name: Verify the bundled caption script and package IPA
+        timeout-minutes: 4
+        run: bash "$RUNNER_TEMP/russiantube-codemagic/5.sh"
+
+      - name: Retain the checked unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: RussianTube-local-captions-unsigned-IPA
+          path: RussianTube-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
