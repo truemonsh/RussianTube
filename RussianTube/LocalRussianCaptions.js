@@ -18,8 +18,8 @@
     const buttonSelector = 'button,[role="button"]';
     const rowsSelector = '.ytp-menuitem,[role="menuitem"],[role="menuitemradio"],' +
         'ytm-menu-popup-renderer button,ytm-menu-item button,ytm-menu-item[role="button"]';
-    const MAX_LAG_MS = 1500;
-    const DISPLAY_MS = 1900;
+    const MAX_LAG_MS = 4000;
+    const DISPLAY_MS = 3400;
     const MIN_REPLACE_MS = 600;
     const isShorts = () => location.pathname.startsWith('/shorts/');
     let job = null, enabled = false, scope = null, serial = 0, generation = 0;
@@ -107,7 +107,10 @@
         // Prefer the root that actually contains the visible source captions.
         const chosen = matched.find(x => x.text) ||
             matched.find(x => x.player.root === scope?.root) || matched[0];
-        if (!chosen) { if (scope) reset(); return; }
+        if (!chosen) {
+            if (scope && (scope.id !== id || scope.video.seeking || scope.video.ended || adPlaying(scope.root))) reset();
+            return; // Brief DOM/layout gaps are not a playback boundary.
+        }
         const {player: {root, video, mobile}, text} = chosen;
         if (isShorts()) {
             if (lastShortCard?.id === id && lastShortCard.card !== mobile) {
@@ -119,10 +122,14 @@
             lastShortCard = null;
         }
         const media = isShorts() ? (video.currentSrc || '') : '';
-        if (!scope || scope.id !== id || scope.root !== root || scope.video !== video || scope.media !== media) {
+        if (!scope || scope.id !== id || scope.video !== video || scope.media !== media) {
             reset();
             scope = {id, root, video, media};
+        } else {
+            scope.root = root;
         }
+        if (overlay && overlay.parentNode !== scope.root &&
+            overlay.style.visibility !== 'hidden') scope.root.appendChild(overlay);
         if (isShorts() && previousSource?.id !== id && previousSource?.text === text) return;
         if (text) previousSource = {id, text};
         if (heldFrame && now - lastPaint >= MIN_REPLACE_MS) {
@@ -130,9 +137,8 @@
             heldFrame = null;
             window.rtLocalRussian.render(item.sourceEpoch, item.seq, item.translated, true);
         }
-        if (text === lastText) return;
+        if (!text || text === lastText) return;
         lastText = text;
-        if (!text) return;
         const seq = ++serial;
         pending.set(seq, {at: now});
         if (pending.size > 24) pending.delete(pending.keys().next().value);

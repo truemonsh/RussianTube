@@ -3,7 +3,7 @@ name: RussianTube local captions QA
 on:
   push:
     branches:
-      - dot/russiantube-shorts-qa
+      - dot/russiantube-caption-recovery
     paths:
       - .github/workflows/local-captions-ipa.yml
 
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: russiantube-shorts-qa
+  group: russiantube-caption-recovery
   cancel-in-progress: false
 
 jobs:
@@ -60,6 +60,16 @@ jobs:
 
       - name: Test caption fixtures
         run: bash "$RUNNER_TEMP/russiantube-codemagic/1.sh"
+
+      - name: Exercise native translation loop recovery
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun swiftc -target "$(uname -m)-apple-macosx15.0" -parse-as-library \
+            RussianTube/LocalCaptions.swift Tests/test-local-translation.swift \
+            -o "$RUNNER_TEMP/russiantube-translation-fixture"
+          "$RUNNER_TEMP/russiantube-translation-fixture"
 
       - name: Generate Xcode project with pinned XcodeGen
         timeout-minutes: 5

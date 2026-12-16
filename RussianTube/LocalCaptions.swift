@@ -15,6 +15,7 @@ final class LocalCaptions: ObservableObject {
     enum Stage: String {
         case waiting = "Ожидает английскую реплику"
         case captured = "Английская реплика получена"
+        case cueRetry = "Не удалось перевести реплику. Продолжаем со следующей."
         case translated = "Перевод Apple получен"
         case displayed = "Плеер принял русскую реплику"
         case missed = "Плеер не показал русскую реплику"
@@ -62,6 +63,12 @@ final class LocalCaptions: ObservableObject {
 
     @available(iOS 18.0, *)
     @MainActor func run(_ session: TranslationSession) async {
+        await run(prepare: { try await session.prepareTranslation() },
+                  translate: { try await session.translate($0).targetText })
+    }
+
+    @MainActor func run(prepare: () async throws -> Void,
+                        translate: (String) async throws -> String) async {
         let id = UUID()
         let stream = AsyncStream<Cue>(bufferingPolicy: .bufferingNewest(1)) { continuation in
             sink?.finish()
@@ -74,20 +81,26 @@ final class LocalCaptions: ObservableObject {
         }
         var cache: [String: String] = [:]
         do {
-            try await session.prepareTranslation()
+            try await prepare()
             guard !Task.isCancelled, streamID == id else { return }
             failed = false
             for await cue in stream {
                 guard !Task.isCancelled, streamID == id else { return }
                 let frame = cue.frame
-                let maxAge: TimeInterval = 1.5
+                let maxAge: TimeInterval = 4
                 guard epoch == frame.epoch, frame.sequence > highestPublished,
                       ProcessInfo.processInfo.systemUptime - cue.receivedAt <= maxAge else { continue }
                 let result: String
                 if let cached = cache[frame.text] {
                     result = cached
                 } else {
-                    result = try await session.translate(frame.text).targetText
+                    do {
+                        result = try await translate(frame.text)
+                    } catch {
+                        guard !Task.isCancelled, streamID == id else { return }
+                        if epoch == frame.epoch { stage = .cueRetry }
+                        continue
+                    }
                     if cache.count >= 100 { cache.removeAll(keepingCapacity: true) }
                     cache[frame.text] = result
                 }
@@ -125,12 +138,17 @@ final class LocalCaptions: ObservableObject {
 @available(iOS 18.0, *)
 struct CaptionTranslationTask: ViewModifier {
     let enabled: Bool
-    @ObservedObject var captions: LocalCaptions
+    let captions: LocalCaptions
+    @State private var configuration: TranslationSession.Configuration?
 
     func body(content: Content) -> some View {
-        content.translationTask(enabled ? .init(source: .init(identifier: "en"),
-                                                target: .init(identifier: "ru")) : nil) { session in
-            await captions.run(session)
-        }
+        content
+            .translationTask(configuration) { session in
+                await captions.run(session)
+            }
+            .onChange(of: enabled, initial: true) { _, value in
+                configuration = value ? .init(source: .init(identifier: "en"),
+                                               target: .init(identifier: "ru")) : nil
+            }
     }
 }

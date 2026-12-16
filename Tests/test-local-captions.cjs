@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const source = fs.readFileSync('RussianTube/LocalRussianCaptions.js', 'utf8');
 
 function fixture(layout = 'mobile-only') {
-    let caption = 'Hello there', overlay = null, now = 0, hidden = false;
+    let caption = 'Hello there', overlay = null, now = 0, hidden = false, regularRootOverride;
     let shortBActive = false, shortBCaption = 'A different voice', activeAppendCount = 0;
     const messages = [], timers = [], events = {};
     const line = {get innerText() { return caption; }, getAttribute: () => null,
@@ -18,7 +18,7 @@ function fixture(layout = 'mobile-only') {
         getAttribute: () => null, closest: () => null, getClientRects: () => [1],
         querySelector: () => null, classList: {contains: () => false},
         querySelectorAll: q => q === 'video' ? [element] : q === '.ytp-caption-segment' ? [segment] : [],
-        appendChild: node => { overlay = node; activeAppendCount++; }
+        appendChild(node) { overlay = node; node.parentNode = this; activeAppendCount++; }
     });
     const shortCards = [makeShort(video, line), makeShort(second, secondLine)];
     const makePlayer = (element, hasLines) => ({
@@ -26,7 +26,7 @@ function fixture(layout = 'mobile-only') {
         classList: {contains: () => false},
         querySelectorAll: q => q === 'video' ? [element] :
             q === '.ytp-caption-segment' && hasLines ? [line] : [],
-        appendChild: node => { overlay = node; activeAppendCount++; }
+        appendChild(node) { overlay = node; node.parentNode = this; activeAppendCount++; }
     });
     const main = makePlayer(video, true);
     const desktop = layout === 'desktop' ? main : layout === 'duplicate-roots' ?
@@ -36,8 +36,8 @@ function fixture(layout = 'mobile-only') {
         pathname: layout === 'shorts' ? '/shorts/Gvhu1lX0UDw' : '/watch', search: '?v=Gvhu1lX0UDw'};
     const doc = {
         get hidden() { return hidden; },
-        querySelector: q => q === '#movie_player' ? desktop :
-            q === 'ytm-player, #player-container-id, #player-container' ? mobile : null,
+        querySelector: q => q === '#movie_player' ? (regularRootOverride || desktop) :
+            q === 'ytm-player, #player-container-id, #player-container' ? (regularRootOverride || mobile) : null,
         querySelectorAll: q => layout === 'shorts' && q.startsWith('ytd-reel-video-renderer') ? shortCards : [],
         addEventListener: (e, f) => { events[e] = f; },
         createElement: () => ({style: {}, setAttribute(){},
@@ -55,6 +55,7 @@ function fixture(layout = 'mobile-only') {
         get text() { return overlay?.style.visibility === 'visible' ? overlay.firstChild.textContent : undefined; },
         get box() { return overlay; },
         get appends() { return activeAppendCount; },
+        replaceRegularRoot() { regularRootOverride = makePlayer(video, true); return regularRootOverride; },
         swipe({updateURL = true} = {}) {
             shortBActive = true;
             if (updateURL) loc.pathname = '/shorts/otherVideo1';
@@ -134,13 +135,13 @@ for (const invalidate of [
     f.api.setEnabled(true);
     f.advance();
     const old = f.lastCue();
-    f.advance(1501);
+    f.advance(4001);
     assert.equal(f.render(old), false, 'Never display a result older than the latency bound');
     f.setCaption('Fresh English');
     f.advance();
     assert.equal(f.render(f.lastCue()), true);
     f.setCaption('');
-    f.advance(1900);
+    f.advance(3400);
     assert.equal(f.text, undefined, 'Overlay expires even if there is no replacement cue');
 }
 
@@ -175,7 +176,7 @@ console.log('Local Russian captions: 4 layouts, rapid/mixed delays, epoch resets
     assert.equal(f.render(next, 'Новый ролик'), true);
     assert.equal(f.text, 'Новый ролик');
     f.secondCaption('');
-    f.advance(2000);
+    f.advance(3500);
     assert.equal(f.text, undefined, 'No source cue means no invented Russian output');
 }
 {
@@ -220,3 +221,31 @@ console.log('Shorts: viewport selection, stale swipe rejection, readable bottom 
     f.advance();
     assert.equal(f.lastCue().text, 'Visible English audio');
 }
+
+{
+    const f = fixture();
+    f.api.setEnabled(true);
+    f.advance();
+    const first = f.lastCue();
+    f.advance(2200);
+    assert.equal(f.render(first, 'Первая реплика'), true, 'An on-time but >1.5 s translation must render');
+    const before = f.box;
+    const mount = f.replaceRegularRoot();
+    f.advance(120);
+    assert.equal(f.box, before, 'DOM replacement must reuse the subtitle block');
+    assert.equal(f.box.parentNode, mount, 'Visible caption is remounted after DOM rebuild');
+    assert.equal(f.text, 'Первая реплика');
+    for (let i=0; i<10; i++) {
+        f.setCaption('Normal speech sentence ' + i);
+        f.advance(1300);
+        const current = f.lastCue();
+        assert.equal(current.epoch, first.epoch, 'Same movie after DOM replacement retains its epoch');
+        f.advance(i % 2 ? 750 : 1800);
+        assert.equal(f.render(current, 'Очередная реплика ' + i), true);
+        assert.equal(f.text, 'Очередная реплика ' + i);
+    }
+    f.setCaption('');
+    f.advance(3500);
+    assert.equal(f.text, undefined);
+}
+console.log('Slow regular playback, DOM remount, and bounded overlay expiry passed');
