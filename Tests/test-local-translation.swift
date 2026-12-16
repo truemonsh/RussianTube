@@ -15,9 +15,14 @@ struct TranslationLoopFixture {
 
     @MainActor static func main() async throws {
         let state = LocalCaptions()
+        var previousStarted = false
         let task = Task {
             await state.run(prepare: {}, translate: { text in
                 switch text {
+                case "previous short":
+                    previousStarted = true
+                    try await Task.sleep(nanoseconds: 150_000_000)
+                    return "НЕ ПОКАЗЫВАТЬ"
                 case "first cue": throw SyntheticError.expectedFailure
                 case "slow followup":
                     try await Task.sleep(nanoseconds: 2_100_000_000)
@@ -34,6 +39,13 @@ struct TranslationLoopFixture {
         try await wait("delayed followup not rendered") { state.rendered?.sequence == 2 }
         state.receive(epoch: "normal-speed", sequence: 3, text: "continued cue")
         try await wait("loop stopped after first rendering") { state.rendered?.sequence == 3 }
-        print("Native loop continued after a thrown cue and rendered a delayed followup")
+        state.receive(epoch: "first-short", sequence: 1, text: "previous short")
+        try await wait("previous short never started") { previousStarted }
+        state.invalidate(epoch: "first-short")
+        try await Task.sleep(nanoseconds: 210_000_000)
+        guard state.rendered == nil else { throw FixtureFailure.deadline("previous Short leaked after navigation") }
+        state.receive(epoch: "next-short", sequence: 1, text: "current short")
+        try await wait("stream did not survive navigation") { state.rendered?.epoch == "next-short" }
+        print("Native loop continued after a thrown cue and discarded a stale translation after navigation")
     }
 }
