@@ -3,7 +3,7 @@ name: RussianTube local captions QA
 on:
   push:
     branches:
-      - dot/russiantube-caption-recovery
+      - dot/russiantube-caption-release-gate
     paths:
       - .github/workflows/local-captions-ipa.yml
 
@@ -11,11 +11,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: russiantube-caption-recovery
+  group: russiantube-caption-release-gate
   cancel-in-progress: false
 
 jobs:
-  verify-and-package:
+  verify-caption-release:
     runs-on: macos-26-intel
     timeout-minutes: 55
     steps:
@@ -59,7 +59,9 @@ jobs:
         run: bash "$RUNNER_TEMP/russiantube-codemagic/0.sh"
 
       - name: Test caption fixtures
-        run: bash "$RUNNER_TEMP/russiantube-codemagic/1.sh"
+        run: |
+          bash "$RUNNER_TEMP/russiantube-codemagic/1.sh"
+          node Tests/test-live-shorts-layout.cjs
 
       - name: Exercise native translation loop recovery
         timeout-minutes: 5
@@ -106,20 +108,4 @@ jobs:
           name: RussianTube-local-simulator-diagnostics
           path: rt-ci/
           if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Build unsigned device app
-        timeout-minutes: 8
-        run: bash "$RUNNER_TEMP/russiantube-codemagic/4.sh"
-
-      - name: Verify the bundled caption script and package IPA
-        timeout-minutes: 4
-        run: bash "$RUNNER_TEMP/russiantube-codemagic/5.sh"
-
-      - name: Retain the checked unsigned IPA
-        uses: actions/upload-artifact@v4
-        with:
-          name: RussianTube-local-captions-unsigned-IPA
-          path: RussianTube-unsigned.ipa
-          if-no-files-found: error
           retention-days: 7

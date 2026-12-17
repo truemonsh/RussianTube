@@ -19,6 +19,7 @@
     const rowsSelector = '.ytp-menuitem,[role="menuitem"],[role="menuitemradio"],' +
         'ytm-menu-popup-renderer button,ytm-menu-item button,ytm-menu-item[role="button"]';
     const MAX_LAG_MS = 4000;
+    const CUE_POLL_MS = 120;
     const DISPLAY_MS = 3400;
     const MIN_REPLACE_MS = 600;
     const isShorts = () => location.pathname.startsWith('/shorts/');
@@ -26,6 +27,7 @@
     let overlay = null, overlayUntil = 0, lastShown = 0, lastText = '', lastPaint = -Infinity;
     let previousSource = null, lastShortCard = null, heldFrame = null;
     const pending = new Map();
+    let lastSentAt = -Infinity;
     const page = String(Date.now()) + '-' + Math.random().toString(36).slice(2);
     const epoch = () => page + ':' + generation;
     const send = payload => window.webkit?.messageHandlers?.localRussianCue?.postMessage(payload);
@@ -41,10 +43,11 @@
         heldFrame = null;
         generation++;
         pending.clear();
+        lastSentAt = -Infinity;
         lastText = '';
         clear();
     };
-    const shortsRoot = 'ytd-reel-video-renderer,ytm-reel-video-renderer,ytm-shorts-player-renderer,ytm-shorts-video-renderer';
+    const shortsRoot = 'ytd-reel-video-renderer,ytd-reel-video-renderer-cow,ytm-reel-video-renderer,ytm-shorts-player-renderer,ytm-shorts-video-renderer';
     const feedVisibility = video => {
         if (!video.getBoundingClientRect) return 0;
         const r = video.getBoundingClientRect();
@@ -59,7 +62,7 @@
         if (isShorts()) {
             return [...document.querySelectorAll(shortsRoot)].flatMap(card => {
                 if (!visible(card)) return [];
-                const root = card.querySelector('#movie_player,.html5-video-player,ytm-player') || card;
+                const root = card.querySelector('#shorts-player,#movie_player,.html5-video-player,ytm-player') || card;
                 const video = [...root.querySelectorAll('video')].filter(visible)
                     .sort((a,b) => feedVisibility(b) - feedVisibility(a))[0];
                 const score = video ? feedVisibility(video) : 0;
@@ -137,11 +140,12 @@
             heldFrame = null;
             window.rtLocalRussian.render(item.sourceEpoch, item.seq, item.translated, true);
         }
-        if (!text || text === lastText) return;
+        // sync can also be called by render; keep sample count bounded by time.
+        if (!text || text === lastText || now - lastSentAt < CUE_POLL_MS) return;
+        lastSentAt = now;
         lastText = text;
         const seq = ++serial;
         pending.set(seq, {at: now});
-        if (pending.size > 24) pending.delete(pending.keys().next().value);
         send({kind: 'cue', epoch: epoch(), sequence: String(seq), text});
     };
     window.rtLocalRussian = {
@@ -267,7 +271,7 @@
         if (!scope || !event?.target || event.target === scope.video) reset();
     }, true);
     document.addEventListener('visibilitychange', sync, true);
-    setInterval(sync, 120);
+    setInterval(sync, CUE_POLL_MS);
     setInterval(tick, 300);
     tick();
 })();
