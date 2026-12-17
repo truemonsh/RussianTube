@@ -58,6 +58,9 @@ jobs:
       - name: Generate the prototype app and fixtures
         run: bash "$RUNNER_TEMP/russiantube-codemagic/0.sh"
 
+      - name: Check JavaScript bridge syntax
+        run: node --check RussianTube/LocalRussianCaptions.js
+
       - name: Test caption fixtures
         run: |
           bash "$RUNNER_TEMP/russiantube-codemagic/1.sh"
