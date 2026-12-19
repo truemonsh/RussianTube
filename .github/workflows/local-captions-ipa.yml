@@ -1,9 +1,9 @@
-name: RussianTube integrated caption reliability QA
+name: RussianTube local diagnostics QA
 
 on:
   push:
     branches:
-      - dot/russiantube-caption-release-gate
+      - dot/russiantube-local-diagnostics
     paths:
       - .github/workflows/local-captions-ipa.yml
 
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: russiantube-caption-release-gate
+  group: russiantube-local-diagnostics
   cancel-in-progress: false
 
 jobs:
@@ -27,7 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git hash-object --no-filters codemagic.yaml)" = fbbd5be3407967fbfb5b6976854386fe653125f3
+          test "$(git hash-object --no-filters codemagic.yaml)" = 972196faeadc431e99a374e214d572a2c4a48acd
           test -f RussianTube/LocalCaptions.swift
           test -f RussianTube/LocalRussianCaptions.js
           git rev-parse HEAD
@@ -103,63 +103,6 @@ jobs:
       - name: Run simulator UI gate
         timeout-minutes: 32
         run: bash "$RUNNER_TEMP/russiantube-codemagic/3.sh"
-
-      - name: Build unsigned iPhone app
-        timeout-minutes: 18
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash "$RUNNER_TEMP/russiantube-codemagic/4.sh"
-          python3 - <<'PY'
-          import os, pathlib, plistlib
-          n = int(os.environ["GITHUB_RUN_NUMBER"])
-          a = int(os.environ["GITHUB_RUN_ATTEMPT"])
-          major, minor = divmod(n - 1, 100)
-          if not 1 <= major + 1 <= 9999 or not 1 <= a <= 100:
-              raise SystemExit("Build number outside CFBundleVersion range")
-          value = f"{major + 1}.{minor}.{a - 1}"
-          file = pathlib.Path("build/Build/Products/Release-iphoneos/RussianTube.app/Info.plist")
-          raw = file.read_bytes()
-          info = plistlib.loads(raw)
-          if info.get("CFBundleIdentifier") != "com.truemonsh.russiantube":
-              raise SystemExit("Unexpected bundle identifier")
-          info["CFBundleVersion"] = value
-          file.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML))
-          with open(os.environ["GITHUB_ENV"], "a") as out:
-              print(f"RT_EXPECTED_BUILD={value}", file=out)
-          print(f"RussianTube CFBundleVersion: {value}")
-          PY
-
-      - name: Package and verify unsigned IPA
-        timeout-minutes: 4
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash "$RUNNER_TEMP/russiantube-codemagic/5.sh"
-          python3 - <<'PY'
-          import hashlib, os, pathlib, plistlib, zipfile
-          file = pathlib.Path("RussianTube-unsigned.ipa")
-          with zipfile.ZipFile(file) as ipa:
-              info = plistlib.loads(ipa.read("Payload/RussianTube.app/Info.plist"))
-          if info.get("CFBundleVersion") != os.environ["RT_EXPECTED_BUILD"]:
-              raise SystemExit("Packaged build number does not match")
-          if info.get("CFBundleIdentifier") != "com.truemonsh.russiantube":
-              raise SystemExit("Unexpected packaged bundle identifier")
-          line = f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}"
-          pathlib.Path("RussianTube-unsigned.ipa.sha256").write_text(line + chr(10))
-          print(line)
-          PY
-
-      - name: Upload unsigned IPA for iPhone testing
-        timeout-minutes: 4
-        uses: actions/upload-artifact@v4
-        with:
-          name: RussianTube-unsigned-IPA
-          path: |
-            RussianTube-unsigned.ipa
-            RussianTube-unsigned.ipa.sha256
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Retain simulator diagnostics
         if: always()
