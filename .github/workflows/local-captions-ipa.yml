@@ -1,4 +1,4 @@
-name: RussianTube translation quality QA
+name: RussianTube translation conservative QA
 
 on:
   push:

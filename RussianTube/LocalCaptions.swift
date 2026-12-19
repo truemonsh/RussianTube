@@ -65,14 +65,11 @@ struct SubtitleSentenceAssembler {
         previous = words
         previousAt = now
 
-        if fresh, let prior, !Self.endsSentence(prior.last ?? ""),
-           Self.hasTailCorrection(old: old, new: new),
-           prior.count >= old.count,
-           prior.suffix(old.count).map(Self.key).elementsEqual(old) {
-            // A stable prefix plus one changed tail word and at least one new
-            // word is evidence of ASR revision, not a second spoken phrase.
-            let corrected = (Array(prior.dropLast(old.count)) + words).joined(separator: " ")
-            if corrected.count <= 170 { return (corrected, false) }
+        if fresh, let prior, let priorLast = prior.last, !Self.endsSentence(priorLast),
+           Self.looksLikeAmbiguousRevision(old: old, new: new) {
+            // The DOM supplies no reliable revision identity. Keep both
+            // snapshots separate rather than silently replacing a word.
+            return (words.joined(separator: " "), true)
         }
 
         var overlap = 0
@@ -107,18 +104,10 @@ struct SubtitleSentenceAssembler {
         return next.isEmpty ? nil : (next, pending != nil)
     }
 
-    private static func hasTailCorrection(old: [String], new: [String]) -> Bool {
-        guard old.count >= 4, new.count > old.count else { return false }
-        let unchanged = old.count - 1
-        guard old.prefix(unchanged).elementsEqual(new.prefix(unchanged)),
-              old[unchanged] != new[unchanged],
-              !new.contains(old[unchanged]) else { return false }
-        // Never infer a correction of a dose, a unit, or negation from
-        // text-only DOM overlap. Preserve both snapshots instead.
-        let protected: Set<String> = ["not", "no", "never", "without", "mg", "mcg", "µg", "ug", "g", "ml", "iu", "pg/ml", "ng/dl"]
-        let changed = [old[unchanged], new[unchanged]]
-        guard changed.allSatisfy({ !protected.contains($0) && !$0.hasSuffix("n't") && !$0.contains(where: { $0.isNumber }) }) else { return false }
-        return true
+    private static func looksLikeAmbiguousRevision(old: [String], new: [String]) -> Bool {
+        guard old.count >= 4, new.count >= old.count else { return false }
+        let common = zip(old, new).prefix(while: { $0.0 == $0.1 }).count
+        return common >= 3 && common < old.count && common < new.count
     }
 }
 
@@ -143,7 +132,9 @@ enum CaptionTerminology {
     static func output(_ translated: String, original: String) -> String {
         // If a translated numeric sequence disagrees, show the original instead
         // of silently displaying a materially different quantity.
-        guard quantities(in: translated) == quantities(in: original) else { return "Оригинал: " + original }
+        guard quantities(in: translated) == quantities(in: original),
+              preservesExplicitQualifiers(source: original, target: translated)
+        else { return "Оригинал: " + original }
         return glossary.reduce(translated) { current, entry in
             let term = NSRegularExpression.escapedPattern(for: entry.0)
             return current.replacingOccurrences(of: "(?<![\\p{L}\\p{N}_])\(term)(?![\\p{L}\\p{N}_])",
@@ -156,7 +147,7 @@ enum CaptionTerminology {
     )
 
     private static let unitPattern = try! NSRegularExpression(
-        pattern: #"^\s*(pg/ml|пг/мл|ng/dl|нг/дл|pmol/l|пмоль/л|nmol/l|нмоль/л|mcg|[µμu]g|мкг|mg|мг|ml|мл|iu|ме|g|г|%)($|[^\p{L}\p{N}])"#,
+        pattern: #"^\s*(pg/ml|пг/мл|ng/dl|нг/дл|pmol/l|пмоль/л|nmol/l|нмоль/л|mcg|[µμu]g|мкг|mg|мг|ml|мл|iu|ме|seconds?|секунд(?:а|ы|у)?|minutes?|минут(?:а|ы|у)?|hours?|час(?:а|ов)?|days?|день|дня|дней|дни|сутки|суток|weeks?|недел(?:я|и|ь|ю)|months?|месяц(?:а|ев)?|years?|год(?:а|ов)?|лет|g|г|%)($|[^\p{L}\p{N}])"#,
         options: [.caseInsensitive]
     )
 
@@ -165,8 +156,40 @@ enum CaptionTerminology {
         "pmol/l": "pmol/l", "пмоль/л": "pmol/l", "nmol/l": "nmol/l", "нмоль/л": "nmol/l",
         "mcg": "mcg", "µg": "mcg", "μg": "mcg", "ug": "mcg", "мкг": "mcg",
         "mg": "mg", "мг": "mg", "ml": "ml", "мл": "ml", "iu": "iu", "ме": "iu",
-        "g": "g", "г": "g", "%": "%"
+        "g": "g", "г": "g", "%": "%",
+        "second": "second", "seconds": "second", "секунда": "second", "секунды": "second", "секунду": "second", "секунд": "second",
+        "minute": "minute", "minutes": "minute", "минута": "minute", "минуты": "minute", "минуту": "minute", "минут": "minute",
+        "hour": "hour", "hours": "hour", "час": "hour", "часа": "hour", "часов": "hour",
+        "day": "day", "days": "day", "день": "day", "дня": "day", "дней": "day", "дни": "day", "сутки": "day", "суток": "day",
+        "week": "week", "weeks": "week", "неделя": "week", "недели": "week", "недель": "week", "неделю": "week",
+        "month": "month", "months": "month", "месяц": "month", "месяца": "month", "месяцев": "month",
+        "year": "year", "years": "year", "год": "year", "года": "year", "годов": "year", "лет": "year"
     ]
+
+    private static func contains(_ text: String, _ pattern: String) -> Bool {
+        text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func preservesExplicitQualifiers(source: String, target: String) -> Bool {
+        // Conservative filter for a small allow-list of explicit negative or
+        // comparative constructions. This is not semantic validation.
+        let limits = [
+            (#"\b(?:no\s+more\s+than|not\s+more\s+than|at\s+most|do(?:n't|n’t|\s+not)\s+exceed)\b"#,
+             #"\b(?:не\s+(?:более|больше|выше|превыш\w*)|максимум|не\s+долж\w*\s+превыш\w*)\b"#),
+            (#"\b(?:no\s+less\s+than|not\s+less\s+than|at\s+least)\b"#,
+             #"\b(?:не\s+(?:менее|меньше|ниже)|минимум|как\s+минимум)\b"#)
+        ]
+        var remainingSource = source
+        var remainingTarget = target
+        for (en, ru) in limits where contains(source, en) {
+            if !contains(target, ru) { return false }
+            remainingSource = remainingSource.replacingOccurrences(of: en, with: "", options: [.regularExpression, .caseInsensitive])
+            remainingTarget = remainingTarget.replacingOccurrences(of: ru, with: "", options: [.regularExpression, .caseInsensitive])
+        }
+        let enNegation = #"\b(?:not|no|never|neither|nothing|without|cannot)\b|n['’]t\b"#
+        let ruNegation = #"\b(?:не|ни|нет|никогда|ничего|ничто|никто|без|нельзя|невозможно|запрещено)\b"#
+        return !contains(remainingSource, enNegation) || contains(remainingTarget, ruNegation)
+    }
 
     private struct Quantity: Equatable {
         let value: String
