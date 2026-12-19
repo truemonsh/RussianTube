@@ -124,6 +124,43 @@ struct TranslationLoopFixture {
         guard diagnostics.shortsCapture == .notConnected else {
             throw FixtureFailure.deadline("not-connected diagnostic missing")
         }
+        let shortA = URL(string: "https://m.youtube.com/shorts/short000001")!
+        let shortB = URL(string: "https://m.youtube.com/shorts/short000002")!
+        diagnostics.updateShortsDiagnosticsRoute(shortA)
+        diagnostics.setShortsDiagnosticsEnabled(true)
+        diagnostics.requestShortsDiagnosticsCopy()
+        guard let oldConsent = diagnostics.shortsDiagnosticsCopyTicket(for: shortA) else {
+            throw FixtureFailure.deadline("copy request missing")
+        }
+        diagnostics.setShortsDiagnosticsEnabled(false)
+        diagnostics.setShortsDiagnosticsEnabled(true)
+        guard !diagnostics.consumeShortsDiagnosticsCopy(oldConsent, for: shortA),
+              diagnostics.shortsDiagnosticsCopyTicket(for: shortA) == nil else {
+            throw FixtureFailure.deadline("old delayed copy revived after consent off/on")
+        }
+        diagnostics.requestShortsDiagnosticsCopy()
+        guard let oldRoute = diagnostics.shortsDiagnosticsCopyTicket(for: shortA) else {
+            throw FixtureFailure.deadline("copy request after new consent missing")
+        }
+        diagnostics.updateShortsDiagnosticsRoute(shortB)
+        diagnostics.updateShortsDiagnosticsRoute(shortA)
+        guard !diagnostics.consumeShortsDiagnosticsCopy(oldRoute, for: shortA) else {
+            throw FixtureFailure.deadline("old delayed copy revived after leaving and returning to same Short")
+        }
+        diagnostics.requestShortsDiagnosticsCopy()
+        guard let oldPlayback = diagnostics.shortsDiagnosticsCopyTicket(for: shortA) else {
+            throw FixtureFailure.deadline("copy request after re-entry missing")
+        }
+        diagnostics.invalidateShortsDiagnosticsPlayback()
+        guard !diagnostics.consumeShortsDiagnosticsCopy(oldPlayback, for: shortA) else {
+            throw FixtureFailure.deadline("old delayed copy revived across same-route playback reset")
+        }
+        diagnostics.requestShortsDiagnosticsCopy()
+        guard let freshTicket = diagnostics.shortsDiagnosticsCopyTicket(for: shortA),
+              diagnostics.consumeShortsDiagnosticsCopy(freshTicket, for: shortA),
+              !diagnostics.consumeShortsDiagnosticsCopy(freshTicket, for: shortA) else {
+            throw FixtureFailure.deadline("fresh copy permission must be usable exactly once")
+        }
         diagnostics.receiveShortsCapture(stage: "source", source: "portal")
         diagnostics.receiveShortsCapture(stage: "source", source: "unexpected private text")
         guard diagnostics.shortsCapture == .portal else {

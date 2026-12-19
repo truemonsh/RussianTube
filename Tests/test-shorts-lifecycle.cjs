@@ -326,14 +326,15 @@ console.log('Shorts event lifecycle: 30 swipes, delayed DOM, quiet SPA navigatio
     f.api.setEnabled(true);
     f.swap(card);
     f.advance(120);
-    assert.equal(f.api.copyShortDiagnostics(),null,'Trace is opt-in');
+    assert.equal(f.api.copyShortDiagnostics(card.id),null,'Trace is opt-in');
     f.api.setShortDiagnostics(true);
     f.advance(120);
     card.setCaption('English after consent DO_NOT_LEAK');
     f.mutation(card.line);
     f.advance(120);
     assert.equal(f.render(f.cue()),true);
-    const trace=f.api.copyShortDiagnostics();
+    const envelope=f.api.copyShortDiagnostics(card.id);
+    const trace=envelope.metrics;
     assert.deepEqual(Object.keys(trace).sort(),
         ['captured','cards','eligible','frames','painted','playback','queued','recoveries','rejected',
             'selection','source','stage','videos','visiblePercent'].sort());
@@ -343,18 +344,29 @@ console.log('Shorts event lifecycle: 30 swipes, delayed DOM, quiet SPA navigatio
     assert.equal(trace.painted,1);
     assert.ok(!JSON.stringify(trace).match(/private|cookie|DO_NOT_LEAK|short000000|English/i));
     trace.stage='spoofed'; // Snapshot is an isolated projection; exporting does not mutate live metrics.
-    assert.equal(f.api.copyShortDiagnostics().stage,'source');
+    assert.equal(f.api.copyShortDiagnostics(card.id).metrics.stage,'source');
     f.api.setShortDiagnostics(false);
-    assert.equal(f.api.copyShortDiagnostics(),null,'Disabling discards retained information');
+    assert.equal(f.api.copyShortDiagnostics(card.id),null,'Disabling discards retained information');
     f.api.setShortDiagnostics(true);
-    assert.equal(f.api.copyShortDiagnostics().captured,0);
-    const old=f.cue(), next=f.mk(1);
+    assert.equal(f.api.copyShortDiagnostics(card.id).metrics.captured,0);
+    assert.equal(f.api.shortDiagnosticsEpochIsCurrent(card.id,envelope.stamp),false,
+        'A delayed copy from earlier consent is invalid after off→on');
+    const prior=f.api.copyShortDiagnostics(card.id), old=f.cue(), next=f.mk(1);
     card.move(-810);f.swap(next,[card]);f.navigate(next);
     f.advance(180);
     assert.equal(f.render(old),false);
-    assert.equal(f.api.copyShortDiagnostics().rejected,1,'Counts stale replay without keeping the old result');
+    assert.equal(f.api.copyShortDiagnostics(card.id),null,'No snapshot for the outgoing route');
+    assert.equal(f.api.shortDiagnosticsEpochIsCurrent(card.id,prior.stamp),false);
+    assert.equal(f.api.copyShortDiagnostics(next.id).metrics.rejected,1,'Counts stale replay without keeping the old result');
     f.loc.pathname='/watch'; f.loc.search='?v='+next.id;
     f.win.fire('popstate');f.advance(240);
-    assert.equal(f.api.copyShortDiagnostics(),null,'Regular watch routes cannot export Shorts traces');
+    assert.equal(f.api.copyShortDiagnostics(next.id),null,'Regular watch routes cannot export Shorts traces');
+    card.move(0); f.navigate(card); f.swap(card); f.advance(180);
+    assert.equal(f.api.shortDiagnosticsEpochIsCurrent(card.id,prior.stamp),false,
+        'Returning to an identical Short cannot revive a previous playback stamp');
+    const exact=f.api.copyShortDiagnostics(card.id);
+    card.v.currentSrc='blob:still-same-route-new-source';
+    assert.equal(f.api.shortDiagnosticsEpochIsCurrent(card.id,exact.stamp),false,
+        'Callback revalidates current media even before an observer has emitted its reset');
 }
 console.log('Opt-in diagnostics snapshot: bounded allowlist, local replay, zero identifiers or caption payload');

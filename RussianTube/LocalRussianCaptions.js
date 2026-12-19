@@ -36,15 +36,17 @@
     const heldFrames = [];
     const pending = new Map();
     const makeShortTrace = () => {
-        let enabled=false, trace;
+        let enabled=false, trace, consent, generation=0;
         const textEnum = (value,listed) => listed.includes(value) ? value : 'none';
         const bounded = (x,limit=999999) => Number.isFinite(x) ? Math.min(limit,Math.max(0,Math.round(x))) : 0;
         const fresh = () => ({stage:'start',source:'none',selection:'none',playback:'none',
              cards:0, videos:0, frames:0, eligible:0, visiblePercent:0, captured:0, queued:0, painted:0, rejected:0, recoveries:0});
         return {
-            set(value) {
-                if (typeof value !== 'boolean' || enabled===value) return;
+            set(value, token = '') {
+                if (typeof value !== 'boolean' || (enabled===value && consent===token)) return;
                 enabled=value;
+                consent=token;
+                generation++;
                 trace=value ? fresh() : null;
             },
             stage(stage,source) {
@@ -74,7 +76,8 @@
                 if (!enabled || !['captured','queued','painted','rejected','recoveries'].includes(field)) return;
                 trace[field]=bounded(trace[field]+1);
             },
-            snapshot() { return enabled ? {...trace} : null; }
+            snapshot() { return enabled ? {...trace} : null; },
+            stamp() { return enabled ? epoch()+':'+generation : null; }
         };
     };
     const shortTrace=makeShortTrace();
@@ -455,11 +458,22 @@
     window.rtLocalRussian = {
         shortStatus() { return isShorts() ? {...shortStatus} : {stage:'not-short'}; },
         shortLifecycleStatus() { return shortLifecycle.debug(); },
-        setShortDiagnostics(value) {
-            shortTrace.set(isShorts() && value===true);
+        setShortDiagnostics(value,consent) {
+            shortTrace.set(isShorts() && value===true,typeof consent==='string' && consent.length<=40 ? consent : '');
             if (isShorts() && value===true) shortLifecycle.refreshDiagnostics();
         },
-        copyShortDiagnostics() { return isShorts() ? shortTrace.snapshot() : null; },
+        copyShortDiagnostics(expectedID) {
+            if (!isShorts() || typeof expectedID!=='string' || watchID()!==expectedID) return null;
+            sync();
+            const metrics=shortTrace.snapshot();
+            return metrics ? {stamp:shortTrace.stamp(),metrics} : null;
+        },
+        shortDiagnosticsEpochIsCurrent(expectedID,stamp) {
+            if (!isShorts() || typeof expectedID!=='string' || watchID()!==expectedID ||
+                typeof stamp!=='string') return false;
+            sync();
+            return stamp===shortTrace.stamp();
+        },
         restart() {
             if (!enabled) return false;
             reset();

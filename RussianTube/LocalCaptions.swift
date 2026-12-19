@@ -279,10 +279,21 @@ final class LocalCaptions: ObservableObject {
     @Published private(set) var shortsCapture: ShortsCapture = .notConnected
     @Published private(set) var shortsDiagnosticsEnabled = false
     @Published private(set) var shortsCopyRevision = 0
+    struct ShortsCopyTicket: Equatable {
+        let revision: Int
+        let consent: UUID
+        let playback: UUID
+    }
+    private(set) var shortsDiagnosticsConsent = UUID()
+    private var shortsDiagnosticsPlayback = UUID()
+    private var shortsDiagnosticsRoute: URL?
+    private var pendingShortsCopy: ShortsCopyTicket?
     @Published private(set) var shortsCopyResult: String?
 
     func setShortsDiagnosticsEnabled(_ value: Bool) {
         guard shortsDiagnosticsEnabled != value else { return }
+        shortsDiagnosticsConsent = UUID()
+        pendingShortsCopy = nil
         shortsDiagnosticsEnabled = value
         shortsCopyResult = nil
     }
@@ -291,10 +302,40 @@ final class LocalCaptions: ObservableObject {
         guard shortsDiagnosticsEnabled else { return }
         shortsCopyResult = nil
         shortsCopyRevision += 1
+        pendingShortsCopy = ShortsCopyTicket(revision: shortsCopyRevision,
+            consent: shortsDiagnosticsConsent, playback: shortsDiagnosticsPlayback)
     }
 
-    func acknowledgeShortsDiagnosticsCopy(_ copied: Bool, revision: Int) {
-        guard shortsDiagnosticsEnabled, revision == shortsCopyRevision else { return }
+    func updateShortsDiagnosticsRoute(_ route: URL?) {
+        guard shortsDiagnosticsRoute != route else { return }
+        shortsDiagnosticsRoute = route
+        invalidateShortsDiagnosticsPlayback()
+    }
+
+    func invalidateShortsDiagnosticsPlayback() {
+        shortsDiagnosticsPlayback = UUID()
+        pendingShortsCopy = nil
+        if shortsCopyResult != nil { shortsCopyResult = nil }
+    }
+
+    func shortsDiagnosticsCopyTicket(for route: URL) -> ShortsCopyTicket? {
+        guard shortsDiagnosticsEnabled, shortsDiagnosticsRoute == route,
+              let pending = pendingShortsCopy,
+              pending.consent == shortsDiagnosticsConsent,
+              pending.playback == shortsDiagnosticsPlayback else { return nil }
+        return pending
+    }
+
+    func consumeShortsDiagnosticsCopy(_ ticket: ShortsCopyTicket, for route: URL) -> Bool {
+        guard shortsDiagnosticsCopyTicket(for: route) == ticket else { return false }
+        pendingShortsCopy = nil
+        return true
+    }
+
+    func acknowledgeShortsDiagnosticsCopy(_ copied: Bool, ticket: ShortsCopyTicket) {
+        guard shortsDiagnosticsEnabled, ticket.consent == shortsDiagnosticsConsent,
+              ticket.playback == shortsDiagnosticsPlayback,
+              ticket.revision == shortsCopyRevision else { return }
         shortsCopyResult = copied ? "Диагностика скопирована" : "Диагностика ещё не получена"
     }
 

@@ -323,37 +323,63 @@ workflows:
                   var appliedManualRestart = 0
                   var manualRestartInFlight: UUID?
                   var previousShortsDiagnostics: Bool?
+                  var previousShortsConsent: UUID?
                   var appliedShortsCopy = 0
+
+                  func shortRoute(_ view: WKWebView?) -> URL? {
+                      guard let url = view?.url, let route = YouTubeBrowser.canonicalWatchURL(url),
+                            route.path.hasPrefix("/shorts/") else { return nil }
+                      return route
+                  }
 
                   func syncDiagnostics(_ view: WKWebView, force: Bool) {
                       guard let local else { return }
                       let wantsCapture = local.shortsDiagnosticsEnabled
-                      if force || wantsCapture != previousShortsDiagnostics {
+                      let consent = local.shortsDiagnosticsConsent
+                      if force || wantsCapture != previousShortsDiagnostics || consent != previousShortsConsent {
                           previousShortsDiagnostics = wantsCapture
-                          view.evaluateJavaScript("window.rtLocalRussian?.setShortDiagnostics(\(wantsCapture ? "true" : "false"))")
+                          previousShortsConsent = consent
+                          view.callAsyncJavaScript(
+                              "window.rtLocalRussian?.setShortDiagnostics(wantsCapture,consent)",
+                              arguments: ["wantsCapture": wantsCapture, "consent": consent.uuidString],
+                              in: nil, in: .page) { _ in }
                       }
-                      let revision = local.shortsCopyRevision
-                      guard wantsCapture, revision > appliedShortsCopy else { return }
-                      appliedShortsCopy = revision
-                      view.evaluateJavaScript("window.rtLocalRussian?.copyShortDiagnostics()") { [weak self, weak view] result, error in
-                          guard let local = self?.local, local.shortsDiagnosticsEnabled,
-                                self?.appliedShortsCopy == revision, local.shortsCopyRevision == revision else { return }
-                          let onShort: Bool
-                          if let url = view?.url, let canonical = YouTubeBrowser.canonicalWatchURL(url) {
-                              onShort = canonical.path.hasPrefix("/shorts/")
-                          } else {
-                              onShort = false
+                      guard let route = shortRoute(view), let ticket = local.shortsDiagnosticsCopyTicket(for: route),
+                            ticket.revision > appliedShortsCopy else { return }
+                      appliedShortsCopy = ticket.revision
+                      let videoID = route.lastPathComponent
+                      view.callAsyncJavaScript(
+                          "return window.rtLocalRussian?.copyShortDiagnostics(expectedID) ?? null",
+                          arguments: ["expectedID": videoID], in: nil, in: .page) { [weak self, weak view] result in
+                          guard let self, let view, let local = self.local,
+                                self.shortRoute(view) == route,
+                                local.shortsDiagnosticsCopyTicket(for:route) == ticket else { return }
+                          guard case .success(let value) = result,
+                                let envelope = value as? [String: Any],
+                                let stamp = envelope["stamp"] as? String, stamp.count <= 90,
+                                let payload = envelope["metrics"] as? [String: Any],
+                                let safe = LocalCaptions.safeShortsReport(payload, translation: local.stage,
+                                    version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                                    build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) else {
+                              if local.consumeShortsDiagnosticsCopy(ticket, for: route) {
+                                  local.acknowledgeShortsDiagnosticsCopy(false, ticket: ticket)
+                              }
+                              return
                           }
-                          if error == nil, onShort, let payload = result as? [String: Any],
-                             let safe = LocalCaptions.safeShortsReport(payload, translation: local.stage,
-                                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-                                build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) {
-                              UIPasteboard.general.setItems(
-                                  [[ "public.utf8-plain-text": safe ]],
-                                  options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
-                              local.acknowledgeShortsDiagnosticsCopy(true, revision: revision)
-                          } else {
-                              local.acknowledgeShortsDiagnosticsCopy(false, revision: revision)
+                          view.callAsyncJavaScript(
+                              "return window.rtLocalRussian?.shortDiagnosticsEpochIsCurrent(expectedID,stamp) ?? false",
+                              arguments: ["expectedID": videoID, "stamp": stamp], in: nil, in: .page
+                          ) { [weak self, weak view] checked in
+                              guard let self, let local = self.local, self.shortRoute(view) == route,
+                                    local.consumeShortsDiagnosticsCopy(ticket, for: route) else { return }
+                              if case .success(let valid) = checked, (valid as? Bool) == true {
+                                  UIPasteboard.general.setItems(
+                                      [[ "public.utf8-plain-text": safe ]],
+                                      options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
+                                  local.acknowledgeShortsDiagnosticsCopy(true, ticket: ticket)
+                              } else {
+                                  local.acknowledgeShortsDiagnosticsCopy(false, ticket: ticket)
+                              }
                           }
                       }
                   }
@@ -415,7 +441,12 @@ workflows:
                       }
                   }
 
+                  func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+                      local?.invalidateShortsDiagnosticsPlayback()
+                  }
+
                   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                      local?.updateShortsDiagnosticsRoute(shortRoute(webView))
                       sync(webView, force: true)
                   }
 
@@ -434,6 +465,7 @@ workflows:
                       }
                       guard let epoch = payload["epoch"] else { return }
                       if payload["kind"] == "reset" {
+                          if canonical.path.hasPrefix("/shorts/") { local?.invalidateShortsDiagnosticsPlayback() }
                           local?.invalidate(epoch: epoch)
                       } else if payload["kind"] == "cue", let rawSequence = payload["sequence"],
                                 let sequence = Int(rawSequence), let text = payload["text"] {
@@ -501,6 +533,8 @@ workflows:
                       context.coordinator.urlObservation = webView.observe(\.url, options: [.new]) { [weak coordinator = context.coordinator] view, _ in
                           let watchURL = view.url.flatMap(Self.canonicalWatchURL)
                           DispatchQueue.main.async {
+                              let shortURL = watchURL?.path.hasPrefix("/shorts/") == true ? watchURL : nil
+                              coordinator?.local?.updateShortsDiagnosticsRoute(shortURL)
                               coordinator?.onWatchURLChange(watchURL)
                           }
                       }
