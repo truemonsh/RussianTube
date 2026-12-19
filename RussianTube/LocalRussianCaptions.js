@@ -71,7 +71,31 @@
         clear();
     };
     const shortsRoot = 'ytd-reel-video-renderer,ytd-reel-video-renderer-cow,ytm-reel-video-renderer,ytm-shorts-player-renderer,ytm-shorts-video-renderer';
+    const shortsFeedHost = 'ytm-shorts-player,ytm-shorts,ytd-shorts';
     const shortsPlayerRoot = '#shorts-player,#movie_player,.html5-video-player,ytm-player';
+    let shortStatus = {stage:'route'};
+    const routeCardID = card => card.getAttribute('video-id') || card.getAttribute('data-video-id') || '';
+    const withinVideo = (node, video) => {
+        if (!node.getBoundingClientRect || !video.getBoundingClientRect) return false;
+        const a = node.getBoundingClientRect(), b = video.getBoundingClientRect();
+        // Full visibility of the cue inside the active video. Exclude off-screen preloaded reels.
+        return a.width > 0 && a.height > 0 && a.left >= Math.max(0,b.left)-4 &&
+            a.right <= Math.min(window.innerWidth,b.right)+4 &&
+            a.top >= Math.max(0,b.top)-4 && a.bottom <= Math.min(window.innerHeight,b.bottom)+4;
+    };
+    const portalLines = (root, mobile, video) => {
+        const feed = mobile.closest(shortsFeedHost);
+        if (!feed) return [];
+        const onScreen = [...feed.querySelectorAll('video')].filter(v => visible(v) && feedVisibility(v) > 0);
+        if (onScreen.length !== 1 || onScreen[0] !== video) return [];
+        const windows = [...feed.querySelectorAll('.ytp-caption-window-container')].filter(node => {
+            if (!visible(node) || root.contains(node) || mobile.contains?.(node)) return false;
+            const owner = node.closest(shortsRoot);
+            return !owner || owner === mobile;
+        }).map(node => [...node.querySelectorAll('.ytp-caption-segment')]
+            .filter(line => visible(line) && withinVideo(line,video))).filter(lines => lines.length);
+        return windows.length === 1 ? windows[0] : [];
+    };
     const feedVisibility = video => {
         if (!video.getBoundingClientRect) return 0;
         const r = video.getBoundingClientRect();
@@ -84,8 +108,8 @@
     };
     const players = () => {
         if (isShorts()) {
-            return [...document.querySelectorAll(shortsRoot)].flatMap(card => {
-                if (!visible(card)) return [];
+            const makeShort = card => {
+                if (card.closest('[aria-hidden="true"]')) return [];
                 const video = [...card.querySelectorAll('video')].filter(visible)
                     .sort((a,b) => feedVisibility(b) - feedVisibility(a))[0];
                 // A reel may contain multiple players. Resolve the root from the chosen video, not selector order.
@@ -93,10 +117,25 @@
                 const root = selectedRoot && card.contains(selectedRoot) ? selectedRoot :
                     (card.querySelector(shortsPlayerRoot) || card);
                 const score = video ? feedVisibility(video) : 0;
-                const explicit = card.getAttribute('video-id') || card.getAttribute('data-video-id');
+                const explicit = routeCardID(card);
                 return score > 0 && (!explicit || explicit === watchID())
-                    ? [{root, mobile: card, video, score}] : [];
-            }).sort((a,b) => b.score - a.score).slice(0,1);
+                    ? [{root, mobile: card, video, score, explicit}] : [];
+            };
+            const cards = [...document.querySelectorAll(shortsRoot)];
+            const matches = cards.flatMap(makeShort).sort((a,b) =>
+                Number(!!b.explicit)-Number(!!a.explicit) || b.score-a.score);
+            if (matches.length) return matches.slice(0,1);
+            // Some mobile layouts own the live video under ytm-shorts-player, outside the reel-card renderer.
+            // Don't substitute an explicitly mismatched reel or search the document for nearby previews.
+            for (const host of document.querySelectorAll(shortsFeedHost)) {
+                if (host.closest('[aria-hidden="true"]')) continue;
+                const visibleVideos = [...host.querySelectorAll('video')].filter(v => visible(v) && feedVisibility(v)>0);
+                if (visibleVideos.length !== 1) continue;
+                const video = visibleVideos[0], owner = video.closest(shortsRoot);
+                if (owner && routeCardID(owner) && routeCardID(owner) !== watchID()) continue;
+                return makeShort(host);
+            }
+            return [];
         }
         const desktop = document.querySelector('#movie_player');
         const mobile = document.querySelector('ytm-player, #player-container-id, #player-container');
@@ -109,9 +148,16 @@
     const adPlaying = root => root?.classList.contains('ad-showing') ||
         root?.classList.contains('ad-interrupting');
     const capture = player => {
-        let lines = [...player.root.querySelectorAll('.ytp-caption-segment')].filter(painted);
+        let lines = [...player.root.querySelectorAll('.ytp-caption-segment')].filter(isShorts() ? visible : painted);
+        let source = 'player';
         if (!lines.length && isShorts() && player.mobile !== player.root) {
-            lines = [...player.mobile.querySelectorAll('.ytp-caption-segment')].filter(visible);
+            lines = [...player.mobile.querySelectorAll('.ytp-caption-segment')].filter(line =>
+                visible(line) && (!line.getBoundingClientRect || withinVideo(line,player.video)));
+            source = 'card';
+        }
+        if (!lines.length && isShorts()) {
+            lines = portalLines(player.root,player.mobile,player.video);
+            source = 'portal';
         }
         const renderedTrack = [...(player.video.textTracks || [])].find(track =>
             track.mode === 'showing' && /^en(?:-|$)/i.test(track.language || ''));
@@ -120,7 +166,8 @@
             [...(renderedTrack?.activeCues || [])].map(cue => (cue.text || '').replace(/<[^>]*>/g, '')).join(' ');
         const text = normalize(visibleText);
         const eligible = /[a-z]{2}/i.test(text) && !/[а-яё]/i.test(text) && text.length <= 420;
-        return eligible ? {text, domLines: domText ? lines : []} : {text: '', domLines: []};
+        return eligible ? {text, domLines: domText ? lines : [], source:domText ? source : 'textTrack'}
+            : {text: '', domLines: [], source:'none'};
     };
     const sync = () => {
         const now = Date.now();
@@ -140,21 +187,26 @@
         const chosen = matched.find(x => x.text) ||
             matched.find(x => x.player.root === scope?.root) || matched[0];
         if (!chosen) {
+            if (isShorts()) shortStatus = {stage:'no-player'};
             if (scope && (scope.id !== id || scope.video.seeking || scope.video.ended || adPlaying(scope.root))) reset();
             updateMask();
             return; // Brief DOM/layout gaps are not a playback boundary.
         }
-        const {player: {root, video, mobile}, text, domLines} = chosen;
+        const {player: {root, video, mobile, explicit}, text, domLines, source} = chosen;
+        const media = isShorts() ? (video.currentSrc || '') : '';
         if (isShorts()) {
-            if (lastShortCard?.id === id && lastShortCard.card !== mobile) {
+            const old = lastShortCard;
+            if (old?.id === id && (old.card !== mobile || old.video !== video) &&
+                explicit !== id && old.video !== video && !(media && old.media === media && old.video.isConnected === false)) {
                 if (scope) reset();
+                shortStatus = {stage:'awaiting-route'};
                 return; // A feed swipe can switch the player before the URL changes.
             }
-            lastShortCard = {id, card: mobile};
+            lastShortCard = {id, card: mobile, video, media};
+            shortStatus = {stage:text ? 'source' : 'no-source',source,explicit:explicit===id};
         } else {
             lastShortCard = null;
         }
-        const media = isShorts() ? (video.currentSrc || '') : '';
         if (!scope || scope.id !== id || scope.video !== video || scope.media !== media) {
             reset();
             scope = {id, root, video, media, domLines};
@@ -180,6 +232,7 @@
         send({kind: 'cue', epoch: epoch(), sequence: String(seq), text});
     };
     window.rtLocalRussian = {
+        shortStatus() { return isShorts() ? {...shortStatus} : {stage:'not-short'}; },
         restart() {
             if (!enabled) return false;
             reset();

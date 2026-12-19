@@ -6,6 +6,8 @@ function fixture(layout = 'mobile-only') {
     let caption = 'Hello there', overlay = null, now = 0, hidden = false, regularRootOverride;
     const cowShorts = layout === 'cow-shorts';
     const shortFixture = layout.startsWith('shorts') || cowShorts;
+    const mobileHost = layout === 'shorts-host', portalLayout = layout === 'shorts-portal';
+    let duplicatePortal = false, foreignPortal = false;
     const ccUI = layout === 'shorts-cc' || layout === 'shorts-overflow';
     let ccEnabled = false, menuOpen = false, ccClicks = 0, overflowClicks = 0;
     let shortBActive = false, shortBCaption = 'A different voice', activeAppendCount = 0;
@@ -55,6 +57,26 @@ function fixture(layout = 'mobile-only') {
     const shortCards = cowShorts ? shortPlayers.map(root => ({...root,
         querySelector: q => q.includes('#shorts-player') ? root : null
     })) : shortPlayers.map(root => root.card || root);
+    const playerRoot = shortPlayers[0], oldMobile = shortCards[0];
+    const smallCaptionRect = () => ({top:122,bottom:154,left:25,right:380,width:355,height:32});
+    const portalLine = {...line, get innerText() { return caption; }, getBoundingClientRect:smallCaptionRect};
+    const ownedPortal = {...line, querySelectorAll: q => q === '.ytp-caption-segment' ? [portalLine] : [],
+        closest: q => foreignPortal && q.startsWith('ytd-reel-video-renderer') ? shortCards[1] : null};
+    const anotherPortal = {...ownedPortal};
+    const host = {...playerRoot,
+        contains: e => e === playerRoot,
+        querySelectorAll: q => q === 'video' ? [video] :
+            q === '.ytp-caption-window-container' ? (duplicatePortal ? [ownedPortal,anotherPortal] : [ownedPortal]) : [],
+        closest: q => q.startsWith('ytm-shorts-player') ? host : null};
+    if (mobileHost || portalLayout) {
+        video.closest = q => q.startsWith('#shorts-player') ? playerRoot : null;
+        playerRoot.contains = () => false;
+        if (portalLayout) {
+            const read = playerRoot.querySelectorAll;
+            playerRoot.querySelectorAll = q => q === '.ytp-caption-segment' ? [] : read(q);
+            oldMobile.closest = q => q.startsWith('ytm-shorts-player') ? host : null;
+        }
+    }
     const makePlayer = (element, hasLines) => ({
         querySelector: q => q === 'video' ? element : null,
         classList: {contains: () => false},
@@ -72,7 +94,9 @@ function fixture(layout = 'mobile-only') {
         get hidden() { return hidden; },
         querySelector: q => q === '#movie_player' ? (regularRootOverride || desktop) :
             q === 'ytm-player, #player-container-id, #player-container' ? (regularRootOverride || mobile) : null,
-        querySelectorAll: q => shortFixture && (cowShorts ? q.split(',').includes('ytd-reel-video-renderer-cow') : q.startsWith('ytd-reel-video-renderer')) ? shortCards : [],
+        querySelectorAll: q => (mobileHost || portalLayout) && q.startsWith('ytm-shorts-player') ? [host] :
+            !mobileHost && shortFixture && (cowShorts ? q.split(',').includes('ytd-reel-video-renderer-cow') :
+            q.startsWith('ytd-reel-video-renderer')) ? shortCards : [],
         addEventListener: (e, f) => { events[e] = f; },
         createElement: () => ({style: {}, setAttribute(){},
             appendChild(n) { this.firstChild = n; }, remove() { overlay = null; }})
@@ -97,6 +121,12 @@ function fixture(layout = 'mobile-only') {
             if (updateURL) loc.pathname = '/shorts/otherVideo1';
         },
         secondCaption(value) { shortBCaption = value; },
+        duplicatePortal(value) { duplicatePortal = value; },
+        foreignPortal(value) { foreignPortal = value; },
+        setExplicitRemount() {
+            shortCards[1].getAttribute = k => k === 'video-id' ? 'Gvhu1lX0UDw' : null;
+            shortBActive = true;
+        },
         setCaption(value) { caption = value; },
         setHidden(value) { hidden = value; events.visibilitychange(); },
         advance(ms = 120) { now += ms; timers[0](); },
@@ -414,3 +444,42 @@ console.log('Shorts: active video root, direct/overflow captions switches, resta
     assert.equal(f.sourceOpacity, '.8', 'Disabling translation always restores English');
 }
 console.log('Translated overlay masks English DOM only while visible, with reversible styles');
+
+{
+    const f = fixture('shorts-host');
+    f.api.setEnabled(true);
+    f.advance();
+    assert.equal(f.lastCue()?.text, 'Hello there', 'Mobile ytm-shorts-player can own the video without any reel card');
+    assert.equal(f.render(f.lastCue()), true);
+    assert.equal(f.api.shortStatus().source, 'player');
+}
+{
+    const f = fixture('shorts-portal');
+    f.api.setEnabled(true);
+    f.duplicatePortal(true);
+    f.advance();
+    assert.equal(f.lastCue(), undefined, 'Two simultaneous portals cannot be safely attributed');
+    f.duplicatePortal(false);
+    f.foreignPortal(true);
+    f.advance();
+    assert.equal(f.lastCue(), undefined, 'Never borrow a window that belongs to a different feed card');
+    f.foreignPortal(false);
+    f.advance();
+    assert.equal(f.lastCue()?.text, 'Hello there');
+    assert.equal(f.api.shortStatus().source, 'portal');
+    assert.equal(f.render(f.lastCue()), true, 'English in a separate portal can still be translated');
+}
+{
+    const f = fixture('shorts');
+    f.api.setEnabled(true);
+    f.advance();
+    const before = f.lastCue();
+    f.setExplicitRemount();
+    f.advance();
+    const next = f.lastCue();
+    assert.equal(next.text, 'A different voice');
+    assert.notEqual(before.epoch,next.epoch);
+    assert.equal(f.render(before), false);
+    assert.equal(f.render(next), true, 'A different card explicitly bound to the same route can recover');
+}
+console.log('Mobile host outside reel cards, unique scoped portal, and explicitly bound remount passed');
