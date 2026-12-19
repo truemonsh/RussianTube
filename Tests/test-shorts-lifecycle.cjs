@@ -36,7 +36,7 @@ function fixture() {
     }
     const mk = (serial, pos=0) => {
         let caption='English cue for clip '+serial;
-        const id='short'+String(serial).padStart(6,'0');
+        let id='short'+String(serial).padStart(6,'0');
         const line={nodeType:1, get innerText(){return caption;}, getClientRects:()=>[1],
             getAttribute:()=>null,matches:q=>q.includes('ytp-caption-segment'),
             closest:q=>q.includes('ytp-caption')?line:null};
@@ -51,7 +51,9 @@ function fixture() {
             textTracks:list,getClientRects:()=>[1],matches:q=>q.includes('video'),
             closest:q=>q.startsWith('#shorts-player')?block:null,
             getBoundingClientRect:()=>({width:400,height:800,left:0,right:400,top:pos,bottom:pos+800})});
-        return {id,line,v,track,block,setCaption(value){caption=value;},move(p){pos=p;}};
+        return {get id(){return id;},line,v,track,block,
+            reassign(serial){id='short'+String(serial).padStart(6,'0');},
+            setCaption(value){caption=value;},move(p){pos=p;}};
     };
     const loc={protocol:'https:',hostname:'m.youtube.com',origin:'https://m.youtube.com',
         href:'https://m.youtube.com/shorts/short000000',pathname:'/shorts/short000000',search:''};
@@ -245,5 +247,73 @@ function fixture() {
     assert.equal(f.cue()?.text,'English cue for clip 0');
     assert.equal(f.state().activeObservers,1);
     assert.equal(f.state().activeIO,1);
+}
+{
+    const f=fixture(), card=f.mk(0);
+    card.v.paused=true; // No outgoing renders, media events or expiring overlays to wake us.
+    f.api.setEnabled(true);
+    f.swap(card);
+    f.advance(0);
+    const first=f.cue();
+    assert.equal(first?.text,'English cue for clip 0');
+    f.advance(30);
+    card.setCaption('A provisional update');
+    f.mutation(card.line);
+    f.advance(60); // The coalescer sampled a changed line at 85ms, before the cue limit.
+    assert.equal(f.cue(),first);
+    card.setCaption('Last changed paused cue');
+    f.mutation(card.line);
+    f.advance(29);
+    assert.equal(f.cue(),first,'No cue sent before the 120ms deadline');
+    f.advance(1);
+    assert.equal(f.cue()?.text,'Last changed paused cue',
+        'One bounded trailing wake captures the latest quiet cue at the deadline');
+    f.advance(2000);
+    assert.equal(Number(f.cue().sequence),Number(first.sequence)+1,'No duplicate trailing cue');
+}
+{
+    const f=fixture(), card=f.mk(0);
+    card.v.currentTime=20;
+    f.api.setEnabled(true);
+    f.swap(card);
+    f.advance(120);
+    const old=f.cue();
+    assert.equal(f.render(old),true);
+
+    card.reassign(1); // DOM says next reel while same video element and old blob keep playing.
+    f.navigate(card);
+    f.advance(120);
+    assert.equal(f.cue(),old);
+    assert.equal(f.render(old),false);
+    card.setCaption('Still the outgoing speaker on retained media');
+    f.mutation(card.line);
+    f.advance(120);
+    assert.equal(f.cue(),old,'A changing outgoing cue is not playback provenance');
+
+    card.v.currentTime=0;
+    f.doc.fire('loadedmetadata',card.v); // Same blob was recycled, with proven new playback timeline.
+    f.advance(120);
+    assert.equal(f.cue(),old,'An exact outgoing cue carried over a verified media reset is still rejected');
+    card.setCaption('English cue for clip 0');
+    f.mutation(card.line);
+    f.advance(120);
+    assert.equal(f.cue(),old,'Retained captions can roll back to an earlier outgoing line');
+    card.setCaption('Fresh cue from reused live reel');
+    f.mutation(card.line);
+    f.advance(120);
+    const verified=f.cue();
+    assert.equal(verified.text,'Fresh cue from reused live reel');
+    assert.notEqual(verified.epoch,old.epoch);
+    assert.equal(f.render(verified),true);
+
+    card.v.currentSrc='blob:quality-reload';
+    f.doc.fire('loadedmetadata',card.v);
+    f.advance(120);
+    assert.equal(f.cue(),verified,'Old cue is held back even when dynamic media reloads on same URL');
+    card.setCaption('Fresh cue after same URL source change');
+    f.mutation(card.line);
+    f.advance(120);
+    assert.equal(f.cue().text,'Fresh cue after same URL source change');
+    assert.notEqual(f.cue().epoch,verified.epoch);
 }
 console.log('Shorts event lifecycle: 30 swipes, delayed DOM, quiet SPA navigation, pause, seek, track, background and observer disposal passed');

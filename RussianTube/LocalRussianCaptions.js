@@ -32,6 +32,7 @@
     let overlay = null, overlayUntil = 0, overlayMediaUntil = null;
     let lastShown = 0, lastText = '', lastPaint = -Infinity;
     let previousSource = null, lastShortCard = null, fallbackSeen = null;
+    let blockedReuse = null, carryCue = null;
     const heldFrames = [];
     const pending = new Map();
     const masked = new Map();
@@ -111,6 +112,12 @@
         return windows.length === 1 ? windows[0] : [];
     };
     const shortMediaMotion = new WeakMap();
+    const mediaLoads = new WeakMap(), seenMetadata = new WeakSet();
+    const noteMetadata = event => {
+        if (event.type !== 'loadedmetadata' || !event.target || seenMetadata.has(event)) return;
+        seenMetadata.add(event);
+        mediaLoads.set(event.target,(mediaLoads.get(event.target)||0)+1);
+    };
     const mediaPriority = video => {
         const sample = shortMediaMotion.get(video);
         if (sample?.at && Date.now()-sample.at<750 && video.paused===false) return 1.20;
@@ -321,22 +328,43 @@
             }
             if (!fallback) fallbackSeen = null;
             const old = lastShortCard;
-            if (fallback && old && old.id !== id && explicit !== id && old.video === video && old.media === media) {
+            const load = mediaLoads.get(video)||0, position = video.currentTime;
+            const changingRoute = old && old.id !== id;
+            const sameElement = old?.video === video;
+            const restartedTimeline = Number.isFinite(position) && Number.isFinite(old?.position) &&
+                old.position-position>.75;
+            if (changingRoute && sameElement && old.media===media &&
+                (explicit!==id || (load===old.load && !restartedTimeline))) {
                 if (scope) reset();
+                if (blockedReuse?.id!==id || blockedReuse.video!==video)
+                    blockedReuse={id,video,texts:new Set()};
+                if (text && !blockedReuse.texts.has(text)) {
+                    blockedReuse.texts.add(text);
+                    if (blockedReuse.texts.size>4) blockedReuse.texts.delete(blockedReuse.texts.values().next().value);
+                }
                 setShortStatus('awaiting-route');
-                return; // URL advanced but this anonymous element still has the outgoing clip loaded.
+                return; // New URL/card ID alone does not establish that the retained video changed.
             }
+            if (sameElement && (changingRoute || old.media!==media)) {
+                const texts = new Set(blockedReuse?.id===id && blockedReuse.video===video
+                    ? blockedReuse.texts : []);
+                if (previousSource?.video===video && previousSource.text) texts.add(previousSource.text);
+                carryCue = texts.size ? {id,video,media,texts} : null;
+            }
+            blockedReuse = null;
             if (old?.id === id && (old.card !== mobile || old.video !== video) &&
                 explicit !== id && old.video !== video && !(media && old.media === media && old.video.isConnected === false)) {
                 if (scope) reset();
                 setShortStatus('awaiting-route');
                 return; // A feed swipe can switch the player before the URL changes.
             }
-            lastShortCard = {id, card: mobile, video, media};
+            lastShortCard = {id, card: mobile, video, media, load, position};
             setShortStatus(text ? 'source' : 'no-source',source,explicit===id);
         } else {
             lastShortCard = null;
             fallbackSeen = null;
+            blockedReuse = null;
+            carryCue = null;
         }
         if (!scope || scope.kind !== kind || scope.id !== id || scope.video !== video || scope.media !== media) {
             reset();
@@ -351,14 +379,23 @@
         if (overlay && overlay.parentNode !== scope.root &&
             overlay.style.visibility !== 'hidden') scope.root.appendChild(overlay);
         if (overlay && overlay.style.visibility !== 'hidden') placeOverlay();
+        if (isShorts() && carryCue?.id===id && carryCue.video===video && carryCue.media===media) {
+            if (carryCue.texts.has(text)) { setShortStatus('awaiting-route'); return; }
+            carryCue = null; // A blank interval or distinct eligible cue ends the subtitle carryover.
+        }
         if (isShorts() && explicit !== id && previousSource?.id !== id && previousSource?.text === text) return;
-        if (text) previousSource = {id, text};
+        if (text) previousSource = {id, text, video};
         while (heldFrames.length && now - lastPaint >= MIN_REPLACE_MS) {
             const item = heldFrames.shift();
             if (window.rtLocalRussian.render(item.sourceEpoch, item.seq, item.translated, true) === true) break;
         }
         // sync can also be called by render; keep sample count bounded by time.
-        if (!text || text === lastText || now - lastSentAt < CUE_POLL_MS) return;
+        if (!text || text === lastText) return;
+        const remaining = CUE_POLL_MS - (now - lastSentAt);
+        if (remaining > 0) {
+            if (isShorts()) shortLifecycle.trailingCue(remaining);
+            return;
+        }
         lastSentAt = now;
         lastText = text;
         const seq = ++serial;
@@ -387,6 +424,8 @@
             previousSource = null;
             lastShortCard = null;
             fallbackSeen = null;
+            blockedReuse = null;
+            carryCue = null;
             shortStatusAt = -Infinity;
             reset();
             if (job) finish(job);
@@ -556,6 +595,7 @@
             tracks = next;
         }
         const onActiveMedia = event => {
+            noteMetadata(event);
             if (event.type === 'timeupdate' && media) {
                 const t = media.currentTime, old = shortMediaMotion.get(media);
                 if (Number.isFinite(t)) {
@@ -619,6 +659,7 @@
             observed = next;
         };
         const preSelectionMedia = event => {
+            noteMetadata(event);
             if (event.target !== media && event.target?.matches?.(mediaSelector)) schedule(0);
         };
         function connect() {
@@ -642,9 +683,11 @@
             timeout = null;
             due = Infinity;
         }
-        function schedule(delay) {
+        function schedule(delay, cueDeadline=false) {
             if (!active()) return;
-            const when = Math.max(now()+delay,lastRun+85);
+            // Captures are independently capped at 120ms by sync(). A pending changed
+            // cue may wake at its exact deadline even if a DOM event just sampled it.
+            const when = Math.max(now()+delay,cueDeadline ? now()+1 : lastRun+85);
             if (timeout !== null && when >= due) return;
             if (timeout !== null) window.clearTimeout(timeout);
             due = when;
@@ -701,6 +744,8 @@
                     lastShortCard = null;
                     fallbackSeen = null;
                     previousSource = null;
+                    blockedReuse = null;
+                    carryCue = null;
                 }
             }
         }
@@ -711,7 +756,9 @@
             if (route!==watchID() || (media && media.isConnected===false)) schedule(0);
             else if ((overlay && overlay.style.visibility!=='hidden') || heldFrames.length) schedule(0);
         }
-        return {supported,stateChanged,heartbeat,manual() { retries=0; checkedFallback=null; schedule(0); },
+        return {supported,stateChanged,heartbeat,
+            trailingCue(delay) { schedule(delay,true); },
+            manual() { retries=0; checkedFallback=null; schedule(0); },
             pagehide() { suspended=true; stateChanged(); },
             pageshow() { suspended=false; stateChanged(); },
             debug() { return {watchers:observed.size,boundTracks:tracks.size,boundMedia:media?1:0,
