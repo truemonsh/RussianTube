@@ -81,6 +81,10 @@ workflows:
               @AppStorage("localRussianCaptions") private var wantsLocalRussian = false
               @StateObject private var local = LocalCaptions()
 
+              private var translationEnabled: Bool {
+                  wantsLocalRussian && hasOpenedVideo && !isOfflineFixture
+              }
+
               private var enabled: Bool {
                   guard #available(iOS 18.0, *) else { return false }
                   return wantsLocalRussian && currentWatchURL != nil &&
@@ -88,7 +92,7 @@ workflows:
               }
               var body: some View {
                   if #available(iOS 18.0, *) {
-                      interface.modifier(CaptionTranslationTask(enabled: enabled, captions: local))
+                      interface.modifier(CaptionTranslationTask(enabled: translationEnabled, captions: local))
                   } else {
                       interface
                   }
@@ -98,6 +102,7 @@ workflows:
               @State private var showSearch = false
               @State private var showCaptions = false
               @State private var currentWatchURL: URL?
+              @State private var hasOpenedVideo = false
               @State private var query = ""
               @State private var searchRequest: SearchRequest?
           
@@ -152,8 +157,10 @@ workflows:
                       }
                       YouTubeBrowser(searchRequest: searchRequest, enabled: enabled, desktopMode: desktopMode, local: local) { url in
                           if currentWatchURL != url {
-                              // Keep the installed translation session for direct video-to-video moves.
-                              if url == nil { local.reset() }
+                              // Keep the translator alive through search and home. The JS playback epoch
+                              // independently drops old captions on direct video-to-video transitions.
+                              if url == nil { local.clearForNavigation() }
+                              else { hasOpenedVideo = true }
                               currentWatchURL = url
                           }
                       }

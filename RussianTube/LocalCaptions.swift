@@ -126,6 +126,10 @@ final class LocalCaptions: ObservableObject {
         if stage != .waiting { stage = .waiting }
     }
 
+    @MainActor func clearForNavigation() {
+        clearPlayback()
+    }
+
     func reset() {
         sink?.finish()
         sink = nil

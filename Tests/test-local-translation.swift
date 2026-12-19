@@ -34,6 +34,26 @@ struct TranslationLoopFixture {
         try await wait("delayed followup not rendered") { state.rendered?.sequence == 2 }
         state.receive(epoch: "normal-speed", sequence: 3, text: "continued cue")
         try await wait("loop stopped after first rendering") { state.rendered?.sequence == 3 }
-        print("Native loop continued after a thrown cue and rendered a delayed followup")
+        // A → search/home → B: retain the active translator, clear A's overlay,
+        // and reject a late render from its old playback epoch.
+        state.clearForNavigation()
+        guard state.rendered == nil, state.stage == .waiting else {
+            throw FixtureFailure.deadline("navigation retained stale playback")
+        }
+        state.receive(epoch: "next-video", sequence: 1, text: "different video")
+        try await wait("new video not translated after leaving player") {
+            state.rendered?.epoch == "next-video"
+        }
+        state.acknowledge(.init(epoch: "normal-speed", sequence: 99, text: "Старый перевод"),
+                          accepted: true, bridgeFailed: false)
+        guard state.stage == .translated else {
+            throw FixtureFailure.deadline("old playback changed the new video status")
+        }
+        // Direct autoplay or a Shorts swipe activates another epoch without toggling translation.
+        state.receive(epoch: "direct-video", sequence: 1, text: "different video again")
+        try await wait("direct video switch did not resume translation") {
+            state.rendered?.epoch == "direct-video"
+        }
+        print("Native loop recovered from a failed cue and translated consecutive video epochs")
     }
 }
