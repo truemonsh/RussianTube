@@ -55,6 +55,10 @@ struct TranslationLoopFixture {
         for (old, new) in [
             ("The dose should be five", "The dose should be ten milligrams."),
             ("The dose is 5 mg", "The dose is 10 mg daily."),
+            ("Take no more than 5 mg daily", "Take no more than 10 mg."),
+            ("Take 5 mg", "Take 10 mg."),
+            ("5 mg", "10 mg."),
+            ("Take five mg daily", "Take ten mg."),
             ("This was reported for Masteron", "This was reported for Mesterolone in that discussion."),
             ("We know they didn’t", "We know they did take it.")
         ] {

@@ -105,9 +105,36 @@ struct SubtitleSentenceAssembler {
     }
 
     private static func looksLikeAmbiguousRevision(old: [String], new: [String]) -> Bool {
-        guard old.count >= 4, new.count >= old.count else { return false }
+        guard !old.isEmpty, !new.isEmpty else { return false }
         let common = zip(old, new).prefix(while: { $0.0 == $0.1 }).count
-        return common >= 3 && common < old.count && common < new.count
+        // A shorter or longer snapshot can be a revision. Exact prefixes
+        // remain ordinary cumulative auto-captions.
+        guard common < old.count && common < new.count else { return false }
+        if common >= 3 { return true }
+
+        let matchingSuffix = zip(old.reversed(), new.reversed()).prefix(while: { $0.0 == $0.1 }).count
+        let suffix = min(matchingSuffix, min(old.count, new.count) - common)
+        guard common > 0 || suffix > 0 else { return false }
+        let older = Array(old[common..<(old.count - suffix)])
+        let newer = Array(new[common..<(new.count - suffix)])
+        return older.contains(where: isSensitiveToken) || newer.contains(where: isSensitiveToken)
+    }
+
+    private static func isSensitiveToken(_ word: String) -> Bool {
+        if word.contains(where: { $0.isNumber }) || word.hasSuffix("n't") || word.hasSuffix("n’t") {
+            return true
+        }
+        let lexicon: Set<String> = [
+            "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+            "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+            "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "half", "point",
+            "no", "not", "never", "without", "cannot", "mg", "mcg", "µg", "μg", "ug", "g", "ml", "iu",
+            "second", "seconds", "minute", "minutes", "hour", "hours", "day", "days", "week", "weeks",
+            "month", "months", "year", "years", "pg/ml", "ng/dl", "nmol/l", "pmol/l"
+        ]
+        return lexicon.contains(word) || CaptionTerminology.glossary.contains {
+            $0.0.lowercased() == word
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-name: RussianTube translation conservative QA
+name: RussianTube translation revision boundaries QA
 
 on:
   push:
