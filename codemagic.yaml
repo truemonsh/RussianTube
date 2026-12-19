@@ -599,7 +599,14 @@ workflows:
                   let canonicalRoute = expectation(for: NSPredicate(format: "value == %@", expectedURL),
                                                    evaluatedWith: captionsButton)
                   wait(for: [canonicalRoute], timeout: 12)
-                  app.buttons["youtube-local-russian"].tap()
+                  let localRussian = app.buttons["youtube-local-russian"]
+                  XCTAssertTrue(localRussian.waitForExistence(timeout: 8))
+                  if localRussian.label == "Включить русский перевод" {
+                      localRussian.tap()
+                  }
+                  let localEnabled = expectation(for: NSPredicate(format: "label == %@", "Выключить русский перевод"),
+                                                  evaluatedWith: localRussian)
+                  wait(for: [localEnabled], timeout: 8)
                   captionsButton.tap()
                   let captureStatus = app.staticTexts["shorts-capture-status"]
                   XCTAssertTrue(captureStatus.waitForExistence(timeout: 8))
