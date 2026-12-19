@@ -35,6 +35,73 @@ struct TranslationLoopFixture {
     }
 
     @MainActor static func main() async throws {
+        var assembler = SubtitleSentenceAssembler()
+        var pending: String?
+        let source = ["Testosterone", "Testosterone is", "Testosterone is not",
+                      "Testosterone is not the only", "Testosterone is not the only hormone."]
+        for (index, snapshot) in source.enumerated() {
+            pending = assembler.process(snapshot, at: Double(index) * 0.1, pending: pending)?.phrase
+        }
+        guard pending == source.last, assembler.hasSentenceEnd(pending ?? ""),
+              !assembler.hasSentenceEnd("Ask Dr.") else {
+            throw FixtureFailure.deadline("sentence/timing boundaries lost the spoken negation")
+        }
+        assembler = SubtitleSentenceAssembler()
+        let revisionStart = assembler.process("I went to the gym", at: 0, pending: nil)?.phrase
+        let revisionEnd = assembler.process("I went to the store yesterday.", at: 0.2, pending: revisionStart)
+        guard revisionEnd?.phrase == "I went to the store yesterday.", revisionEnd?.startsNew == true else {
+            throw FixtureFailure.deadline("ambiguous tail revision should not silently rewrite the prior snapshot")
+        }
+        for (old, new) in [
+            ("The dose should be five", "The dose should be ten milligrams."),
+            ("The dose is 5 mg", "The dose is 10 mg daily."),
+            ("Take no more than 5 mg daily", "Take no more than 10 mg."),
+            ("Take 5 mg", "Take 10 mg."),
+            ("5 mg", "10 mg."),
+            ("Take five mg daily", "Take ten mg."),
+            ("This was reported for Masteron", "This was reported for Mesterolone in that discussion."),
+            ("We know they didn’t", "We know they did take it.")
+        ] {
+            var uncertain = SubtitleSentenceAssembler()
+            let prior = uncertain.process(old, at: 0, pending: nil)?.phrase
+            let next = uncertain.process(new, at: 0.1, pending: prior)
+            guard prior == old, next?.phrase == new, next?.startsNew == true else {
+                throw FixtureFailure.deadline("ambiguous drug, quantity or negation revision was overwritten")
+            }
+        }
+        assembler = SubtitleSentenceAssembler()
+        let first = assembler.process("It was very", at: 0, pending: nil)?.phrase
+        guard assembler.process("very surprising.", at: 0.1, pending: first)?.phrase == "It was very very surprising." else {
+            throw FixtureFailure.deadline("a plausible spoken repetition was deleted")
+        }
+        let continued = assembler.process("After a pause.", at: 2, pending: "Prior segment")
+        guard continued?.phrase == "After a pause.", continued?.startsNew == true else {
+            throw FixtureFailure.deadline("a speech pause joined unrelated phrases")
+        }
+        guard CaptionTerminology.output("DHT и рост SHBG на 0,25 мг",
+                                        original: "DHT and SHBG rise at 0.25 mg") ==
+                  "дигидротестостерон и рост ГСПГ на 0,25 мг",
+              CaptionTerminology.output("Тестостерон не вырос на 25 мг", original: "Testosterone did not rise at 0.25 mg") ==
+                  "Оригинал: Testosterone did not rise at 0.25 mg",
+              CaptionTerminology.output("Концентрация 15 нг/дл", original: "Concentration 15 pg/mL") ==
+                  "Оригинал: Concentration 15 pg/mL",
+              CaptionTerminology.output("на 2,5 мг и 20 МЕ", original: "at 2.5mg and 20 IU") == "на 2,5 мг и 20 МЕ",
+              CaptionTerminology.output("изменилось с −2 до 1 200", original: "changed from -2 to 1200") ==
+                  "изменилось с −2 до 1 200",
+              CaptionTerminology.output("Принимайте больше 5 мг", original: "Take no more than 5 mg") ==
+                  "Оригинал: Take no more than 5 mg",
+              CaptionTerminology.output("Не более 5 мг", original: "No more than 5 mg") == "Не более 5 мг",
+              CaptionTerminology.output("Принимайте менее 5 мг", original: "Take no less than 5 mg") ==
+                  "Оригинал: Take no less than 5 mg",
+              CaptionTerminology.output("Это было 14 недель", original: "It was 14 days") ==
+                  "Оригинал: It was 14 days",
+              CaptionTerminology.output("Это было 14 дней", original: "It was 14 days") == "Это было 14 дней",
+              CaptionTerminology.output("Уровень поднялся", original: "It didn’t rise") == "Оригинал: It didn’t rise",
+              CaptionTerminology.output("Уровень не поднялся", original: "It didn’t rise") == "Уровень не поднялся",
+              CaptionTerminology.output("андрогенного рецептора и DHT2", original: "androgen receptor and DHT2") ==
+                  "андрогенного рецептора и DHT2" else {
+            throw FixtureFailure.deadline("glossary or numeric safety produced an unsafe result")
+        }
         let diagnostics = LocalCaptions()
         guard diagnostics.shortsCapture == .notConnected else {
             throw FixtureFailure.deadline("not-connected diagnostic missing")
@@ -236,6 +303,23 @@ struct TranslationLoopFixture {
         try await wait("buffering reset the source caption deadline") { lagged.stage == .late }
         guard lagged.rendered == nil else {
             throw FixtureFailure.deadline("expired phrase reached the overlay")
+        }
+
+        let guarded = LocalCaptions(phraseDelay: 100_000_000)
+        var guardedRequests: [String] = []
+        let guardedTask = Task {
+            await guarded.run(prepare: {}, translate: {
+                guardedRequests.append($0)
+                return $0.contains("10") ? "Доза составляет 10 мг ежедневно." : "Доза составляет 5 мг."
+            })
+        }
+        defer { guardedTask.cancel(); guarded.reset() }
+        guarded.receive(epoch: "ambiguous-dose", sequence: 1, text: "The dose is 5 mg")
+        guarded.receive(epoch: "ambiguous-dose", sequence: 2, text: "The dose is 10 mg daily.")
+        try await wait("new independent dose cue did not render") { guarded.rendered?.sequence == 2 }
+        guard !guardedRequests.contains(where: { $0.contains("5") && $0.contains("10") }),
+              guardedRequests.last == "The dose is 10 mg daily." else {
+            throw FixtureFailure.deadline("overlapping revisions created a synthetic combined dosing cue")
         }
 
         print("Rolling source windows became ordered phrases without repeated words")

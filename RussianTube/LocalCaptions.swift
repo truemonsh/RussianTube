@@ -2,6 +2,242 @@ import Foundation
 import SwiftUI
 import Translation
 
+@MainActor
+protocol TranslationProvider {
+    func prepare() async throws
+    func translate(_ source: String) async throws -> String
+}
+
+@available(iOS 18.0, *)
+@MainActor
+private struct AppleCaptionTranslationProvider: TranslationProvider {
+    let session: TranslationSession
+
+    func prepare() async throws { try await session.prepareTranslation() }
+    func translate(_ source: String) async throws -> String {
+        try await session.translate(source).targetText
+    }
+}
+
+@MainActor
+private struct ClosureCaptionTranslationProvider: TranslationProvider {
+    let prepareAction: () async throws -> Void
+    let translateAction: (String) async throws -> String
+
+    func prepare() async throws { try await prepareAction() }
+    func translate(_ source: String) async throws -> String { try await translateAction(source) }
+}
+
+// Each update is a snapshot, not an independent utterance. Keep only a short
+// rolling history; callers clear it on any playback epoch change.
+struct SubtitleSentenceAssembler {
+    private var previous: [String] = []
+    private var previousAt = -Double.infinity
+
+    static func words(_ text: String) -> [String] {
+        text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    }
+
+    private static func key(_ word: String) -> String {
+        let value = word.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”«»()[]!?;,:.")).lowercased()
+        return value.isEmpty ? word : value
+    }
+
+    private static func endsSentence(_ word: String) -> Bool {
+        let clean = word.trimmingCharacters(in: CharacterSet(charactersIn: "\"”»)]"))
+        guard let mark = clean.last, ".?!".contains(mark) else { return false }
+        let lower = clean.lowercased()
+        let abbreviations: Set<String> = ["dr.", "mr.", "mrs.", "ms.", "prof.", "vs.", "etc.", "e.g.", "i.e.", "u.s."]
+        return !abbreviations.contains(lower) && clean.count > 2
+    }
+
+    func hasSentenceEnd(_ text: String) -> Bool {
+        Self.words(text).last.map(Self.endsSentence) ?? false
+    }
+
+    mutating func process(_ text: String, at now: TimeInterval, pending: String?) -> (phrase: String, startsNew: Bool)? {
+        let words = Self.words(text)
+        guard !words.isEmpty else { return nil }
+        let old = previous.map(Self.key)
+        let new = words.map(Self.key)
+        let prior = pending.map(Self.words)
+        let fresh = now >= previousAt && now - previousAt < 1.8
+        previous = words
+        previousAt = now
+
+        if fresh, let prior, let priorLast = prior.last, !Self.endsSentence(priorLast),
+           Self.looksLikeAmbiguousRevision(old: old, new: new) {
+            // The DOM supplies no reliable revision identity. Keep both
+            // snapshots separate rather than silently replacing a word.
+            return (words.joined(separator: " "), true)
+        }
+
+        var overlap = 0
+        if fresh, !old.isEmpty {
+            let limit = min(old.count, new.count)
+            for n in stride(from: limit, through: 1, by: -1) {
+                if n == 1 {
+                    guard pending != nil, let first = words.first else { continue }
+                    // Ordinary single-word overlap is ambiguous; preserve
+                    // intentional repetitions unless it is growing a first word.
+                    if old.count > 1 { continue }
+                    if words.count == 1 && Self.endsSentence(first) { continue }
+                }
+                if old.suffix(n).elementsEqual(new.prefix(n)) { overlap = n; break }
+            }
+        }
+
+        let additions = Array(words.dropFirst(overlap))
+        if var combined = prior {
+            if !fresh { return (words.joined(separator: " "), true) }
+            if overlap > 0, let last = combined.last,
+               Self.key(last) == Self.key(words[overlap - 1]),
+               let mark = words[overlap - 1].last, ".?!,;:".contains(mark),
+               let priorMark = last.last, !".?!,;:".contains(priorMark) {
+                combined[combined.count - 1].append(mark)
+            }
+            if additions.isEmpty { return (combined.joined(separator: " "), false) }
+            let candidate = (combined + additions).joined(separator: " ")
+            if candidate.count <= 170 { return (candidate, false) }
+        }
+        let next = additions.joined(separator: " ")
+        return next.isEmpty ? nil : (next, pending != nil)
+    }
+
+    private static func looksLikeAmbiguousRevision(old: [String], new: [String]) -> Bool {
+        guard !old.isEmpty, !new.isEmpty else { return false }
+        let common = zip(old, new).prefix(while: { $0.0 == $0.1 }).count
+        // A shorter or longer snapshot can be a revision. Exact prefixes
+        // remain ordinary cumulative auto-captions.
+        guard common < old.count && common < new.count else { return false }
+        if common >= 3 { return true }
+
+        let matchingSuffix = zip(old.reversed(), new.reversed()).prefix(while: { $0.0 == $0.1 }).count
+        let suffix = min(matchingSuffix, min(old.count, new.count) - common)
+        guard common > 0 || suffix > 0 else { return false }
+        let older = Array(old[common..<(old.count - suffix)])
+        let newer = Array(new[common..<(new.count - suffix)])
+        return older.contains(where: isSensitiveToken) || newer.contains(where: isSensitiveToken)
+    }
+
+    private static func isSensitiveToken(_ word: String) -> Bool {
+        if word.contains(where: { $0.isNumber }) || word.hasSuffix("n't") || word.hasSuffix("n’t") {
+            return true
+        }
+        let lexicon: Set<String> = [
+            "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+            "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+            "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "half", "point",
+            "no", "not", "never", "without", "cannot", "mg", "mcg", "µg", "μg", "ug", "g", "ml", "iu",
+            "second", "seconds", "minute", "minutes", "hour", "hours", "day", "days", "week", "weeks",
+            "month", "months", "year", "years", "pg/ml", "ng/dl", "nmol/l", "pmol/l"
+        ]
+        return lexicon.contains(word) || CaptionTerminology.glossary.contains {
+            $0.0.lowercased() == word
+        }
+    }
+}
+
+enum CaptionTerminology {
+    // Match only a complete untranslated Latin term in the result. Do not
+    // rewrite declined Russian forms or choose a drug based on fuzzy matching.
+    static let glossary: [(String, String)] = [
+        ("androgen receptor", "андрогенный рецептор"), ("insulin sensitivity", "чувствительность к инсулину"),
+        ("testosterone", "тестостерон"), ("estradiol", "эстрадиол"), ("DHT", "дигидротестостерон"),
+        ("SHBG", "ГСПГ"), ("aromatase", "ароматаза"), ("prolactin", "пролактин"),
+        ("progesterone", "прогестерон"), ("pregnenolone", "прегненолон"), ("Masteron", "Мастерон"),
+        ("drostanolone", "дростанолон"), ("boldenone", "болденон"), ("stanozolol", "станозолол"),
+        ("mesterolone", "местеролон"), ("neurosteroids", "нейростероиды"),
+        ("bioavailability", "биодоступность"), ("half-life", "период полувыведения"), ("hypertrophy", "гипертрофия")
+    ]
+
+    static func input(_ text: String) -> String {
+        text.replacingOccurrences(of: #"\b(your|my|his|her|their|our)\s+Goldilocks\s+zone\b"#,
+                                  with: "$1 optimal range", options: [.regularExpression, .caseInsensitive])
+    }
+
+    static func output(_ translated: String, original: String) -> String {
+        // If a translated numeric sequence disagrees, show the original instead
+        // of silently displaying a materially different quantity.
+        guard quantities(in: translated) == quantities(in: original),
+              preservesExplicitQualifiers(source: original, target: translated)
+        else { return "Оригинал: " + original }
+        return glossary.reduce(translated) { current, entry in
+            let term = NSRegularExpression.escapedPattern(for: entry.0)
+            return current.replacingOccurrences(of: "(?<![\\p{L}\\p{N}_])\(term)(?![\\p{L}\\p{N}_])",
+                with: entry.1, options: [.regularExpression, .caseInsensitive])
+        }
+    }
+
+    private static let numberPattern = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])[+\-−]?(?:[0-9]{1,3}(?:[ \u00A0\u202F][0-9]{3})+|[0-9]+)(?:[.,][0-9]+)?"#
+    )
+
+    private static let unitPattern = try! NSRegularExpression(
+        pattern: #"^\s*(pg/ml|пг/мл|ng/dl|нг/дл|pmol/l|пмоль/л|nmol/l|нмоль/л|mcg|[µμu]g|мкг|mg|мг|ml|мл|iu|ме|seconds?|секунд(?:а|ы|у)?|minutes?|минут(?:а|ы|у)?|hours?|час(?:а|ов)?|days?|день|дня|дней|дни|сутки|суток|weeks?|недел(?:я|и|ь|ю)|months?|месяц(?:а|ев)?|years?|год(?:а|ов)?|лет|g|г|%)($|[^\p{L}\p{N}])"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let units: [String: String] = [
+        "pg/ml": "pg/ml", "пг/мл": "pg/ml", "ng/dl": "ng/dl", "нг/дл": "ng/dl",
+        "pmol/l": "pmol/l", "пмоль/л": "pmol/l", "nmol/l": "nmol/l", "нмоль/л": "nmol/l",
+        "mcg": "mcg", "µg": "mcg", "μg": "mcg", "ug": "mcg", "мкг": "mcg",
+        "mg": "mg", "мг": "mg", "ml": "ml", "мл": "ml", "iu": "iu", "ме": "iu",
+        "g": "g", "г": "g", "%": "%",
+        "second": "second", "seconds": "second", "секунда": "second", "секунды": "second", "секунду": "second", "секунд": "second",
+        "minute": "minute", "minutes": "minute", "минута": "minute", "минуты": "minute", "минуту": "minute", "минут": "minute",
+        "hour": "hour", "hours": "hour", "час": "hour", "часа": "hour", "часов": "hour",
+        "day": "day", "days": "day", "день": "day", "дня": "day", "дней": "day", "дни": "day", "сутки": "day", "суток": "day",
+        "week": "week", "weeks": "week", "неделя": "week", "недели": "week", "недель": "week", "неделю": "week",
+        "month": "month", "months": "month", "месяц": "month", "месяца": "month", "месяцев": "month",
+        "year": "year", "years": "year", "год": "year", "года": "year", "годов": "year", "лет": "year"
+    ]
+
+    private static func contains(_ text: String, _ pattern: String) -> Bool {
+        text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func preservesExplicitQualifiers(source: String, target: String) -> Bool {
+        // Conservative filter for a small allow-list of explicit negative or
+        // comparative constructions. This is not semantic validation.
+        let limits = [
+            (#"\b(?:no\s+more\s+than|not\s+more\s+than|at\s+most|do(?:n't|n’t|\s+not)\s+exceed)\b"#,
+             #"\b(?:не\s+(?:более|больше|выше|превыш\w*)|максимум|не\s+долж\w*\s+превыш\w*)\b"#),
+            (#"\b(?:no\s+less\s+than|not\s+less\s+than|at\s+least)\b"#,
+             #"\b(?:не\s+(?:менее|меньше|ниже)|минимум|как\s+минимум)\b"#)
+        ]
+        var remainingSource = source
+        var remainingTarget = target
+        for (en, ru) in limits where contains(source, en) {
+            if !contains(target, ru) { return false }
+            remainingSource = remainingSource.replacingOccurrences(of: en, with: "", options: [.regularExpression, .caseInsensitive])
+            remainingTarget = remainingTarget.replacingOccurrences(of: ru, with: "", options: [.regularExpression, .caseInsensitive])
+        }
+        let enNegation = #"\b(?:not|no|never|neither|nothing|without|cannot)\b|n['’]t\b"#
+        let ruNegation = #"\b(?:не|ни|нет|никогда|ничего|ничто|никто|без|нельзя|невозможно|запрещено)\b"#
+        return !contains(remainingSource, enNegation) || contains(remainingTarget, ruNegation)
+    }
+
+    private struct Quantity: Equatable {
+        let value: String
+        let unit: String?
+    }
+
+    private static func quantities(in text: String) -> [Quantity] {
+        numberPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            guard let range = Range(match.range, in: text) else { return nil }
+            let value = text[range].replacingOccurrences(of: #"[ \u00A0\u202F]"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: "−", with: "-")
+                .replacingOccurrences(of: ",", with: ".")
+            let suffix = String(text[range.upperBound...])
+            let matchedUnit = unitPattern.firstMatch(in: suffix, range: NSRange(suffix.startIndex..., in: suffix))
+                .flatMap { Range($0.range(at: 1), in: suffix) }
+                .map { String(suffix[$0]).lowercased() }
+            return Quantity(value: value, unit: matchedUnit.flatMap { units[$0] })
+        }
+    }
+}
+
 final class LocalCaptions: ObservableObject {
     struct Frame {
         let epoch: String
@@ -102,8 +338,7 @@ final class LocalCaptions: ObservableObject {
     private var streamID: UUID?
     private var phraseDeadline: Task<Void, Never>?
     private var phrase: Cue?
-    private var previousSnapshot: [String] = []
-    private var previousSnapshotAt = -Double.infinity
+    private var sentenceAssembler = SubtitleSentenceAssembler()
 
     func receive(epoch sourceEpoch: String, sequence: Int, text: String) {
         guard !sourceEpoch.isEmpty, sourceEpoch.count < 90, sequence > 0,
@@ -127,60 +362,21 @@ final class LocalCaptions: ObservableObject {
         watchForStall()
     }
 
-    private static func cueWords(_ text: String) -> [String] {
-        text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-    }
-
-    private static func matchKey(_ word: String) -> String {
-        let key = word.trimmingCharacters(in: .punctuationCharacters).lowercased()
-        return key.isEmpty ? word : key
-    }
-
     private func assemble(_ cue: Cue) {
         let frame = cue.frame
-        let now = cue.receivedAt
-        let words = Self.cueWords(frame.text)
-        guard !words.isEmpty else { return }
-        var overlap = 0
-        if now - previousSnapshotAt < 1.8 {
-            let old = previousSnapshot.map(Self.matchKey)
-            let new = words.map(Self.matchKey)
-            let limit = min(old.count, new.count)
-            if limit > 0 {
-                for n in stride(from: limit, through: 1, by: -1) {
-                    if n == 1 && (phrase == nil || old.count > 1 && new.count > 1 && new[0].count < 4) {
-                        continue // An ordinary common word is not good evidence of a repeated window.
-                    }
-                    if old.suffix(n).elementsEqual(new.prefix(n)) { overlap = n; break }
-                }
-            }
+        guard let assembled = sentenceAssembler.process(frame.text, at: cue.receivedAt, pending: phrase?.frame.text) else { return }
+        let next = Cue(frame: Frame(epoch: frame.epoch, sequence: frame.sequence, text: assembled.phrase),
+                       receivedAt: cue.receivedAt)
+        if assembled.startsNew { flushPhrase() }
+        if phrase == nil {
+            queuePhrase(next)
+        } else {
+            // Anchor the entire phrase to the last snapshot accepted by the overlay.
+            phrase = next
         }
-        let additions = words.dropFirst(overlap).joined(separator: " ")
-        previousSnapshot = words
-        previousSnapshotAt = now
-
-        if let waiting = phrase {
-            var combined = waiting.frame.text
-            if overlap > 0, let last = Self.cueWords(combined).last,
-               Self.matchKey(last) == Self.matchKey(words[overlap - 1]),
-               let mark = words[overlap - 1].last, ".?!,;:".contains(mark),
-               let priorMark = combined.last, !".?!,;:".contains(priorMark) {
-                combined.append(mark)
-            }
-            if !additions.isEmpty {
-                if combined.count + additions.count + 1 <= 170 {
-                    combined += " " + additions
-                } else {
-                    flushPhrase()
-                    queuePhrase(Cue(frame: Frame(epoch: frame.epoch, sequence: frame.sequence, text: additions), receivedAt: now))
-                    return
-                }
-            }
-            // Anchor the complete phrase to the last source snapshot accepted by the overlay.
-            phrase = Cue(frame: Frame(epoch: frame.epoch, sequence: frame.sequence, text: combined), receivedAt: now)
-        } else if !additions.isEmpty {
-            queuePhrase(Cue(frame: Frame(epoch: frame.epoch, sequence: frame.sequence, text: additions), receivedAt: now))
-        }
+        // Keep the first-snapshot deadline for rolling fragments. A finished
+        // phrase need not wait for an arbitrary wall-clock pause.
+        if sentenceAssembler.hasSentenceEnd(assembled.phrase) { flushPhrase() }
     }
 
     private func queuePhrase(_ cue: Cue) {
@@ -201,13 +397,6 @@ final class LocalCaptions: ObservableObject {
         guard let cue = phrase else { return }
         phrase = nil
         emit(cue)
-    }
-
-    private static func translationInput(_ text: String) -> String {
-        // A person's metaphorical "Goldilocks zone" is the range that suits them.
-        // Leave standalone terms/names and scientific usages intact.
-        text.replacingOccurrences(of: #"\b(your|my|his|her|their|our)\s+Goldilocks\s+zone\b"#,
-                                  with: "$1 optimal range", options: [.regularExpression, .caseInsensitive])
     }
 
     private func watchForStall() {
@@ -257,12 +446,15 @@ final class LocalCaptions: ObservableObject {
     @available(iOS 18.0, *)
     @MainActor func run(_ session: TranslationSession, revision: Int) async {
         guard revision == restartRevision else { return }
-        await run(prepare: { try await session.prepareTranslation() },
-                  translate: { try await session.translate($0).targetText })
+        await run(provider: AppleCaptionTranslationProvider(session: session))
     }
 
-    @MainActor func run(prepare: () async throws -> Void,
-                        translate: (String) async throws -> String) async {
+    @MainActor func run(prepare: @escaping () async throws -> Void,
+                        translate: @escaping (String) async throws -> String) async {
+        await run(provider: ClosureCaptionTranslationProvider(prepareAction: prepare, translateAction: translate))
+    }
+
+    @MainActor func run(provider: any TranslationProvider) async {
         let id = UUID()
         let stream = AsyncStream<Cue>(bufferingPolicy: .bufferingNewest(4)) { continuation in
             sink?.finish()
@@ -282,7 +474,7 @@ final class LocalCaptions: ObservableObject {
             watchdog?.cancel()
             watchdog = nil
             if latest != nil { stage = .preparing; watchForStall() }
-            try await prepare()
+            try await provider.prepare()
             guard !Task.isCancelled, streamID == id else { return }
             enginePhase = .ready
             failed = false
@@ -295,7 +487,7 @@ final class LocalCaptions: ObservableObject {
                 let maxAge: TimeInterval = 4
                 guard epoch == frame.epoch, frame.sequence > highestPublished,
                       uptime() - cue.receivedAt <= maxAge else { continue }
-                let input = Self.translationInput(frame.text)
+                let input = CaptionTerminology.input(frame.text)
                 let result: String
                 if let cached = cache[input] {
                     result = cached
@@ -303,7 +495,7 @@ final class LocalCaptions: ObservableObject {
                     do {
                         enginePhase = .translating
                         if stage != .displayed && stage != .translated { stage = .translating }
-                        result = try await translate(input)
+                        result = try await provider.translate(input)
                     } catch {
                         guard !Task.isCancelled, streamID == id else { return }
                         enginePhase = .ready
@@ -311,6 +503,7 @@ final class LocalCaptions: ObservableObject {
                         continue
                     }
                     if cache.count >= 100 { cache.removeAll(keepingCapacity: true) }
+                    // Only cache the provider output; the integrity guard uses the original source below.
                     cache[input] = result
                 }
                 guard !Task.isCancelled, streamID == id else { return }
@@ -324,7 +517,8 @@ final class LocalCaptions: ObservableObject {
                 watchdog = nil
                 highestPublished = frame.sequence
                 if stage != .displayed && stage != .translated { stage = .translated }
-                rendered = Frame(epoch: frame.epoch, sequence: frame.sequence, text: result)
+                rendered = Frame(epoch: frame.epoch, sequence: frame.sequence,
+                                 text: CaptionTerminology.output(result, original: frame.text))
                 if highestReceived > frame.sequence { watchForStall() }
             }
         } catch {
@@ -338,8 +532,7 @@ final class LocalCaptions: ObservableObject {
         phraseDeadline?.cancel()
         phraseDeadline = nil
         phrase = nil
-        previousSnapshot = []
-        previousSnapshotAt = -Double.infinity
+        sentenceAssembler = SubtitleSentenceAssembler()
         epoch = nil
         highestReceived = 0
         highestPublished = 0
