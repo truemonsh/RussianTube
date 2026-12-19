@@ -3,6 +3,27 @@ import Foundation
 private enum SyntheticError: Error { case expectedFailure }
 private enum FixtureFailure: Error { case deadline(String) }
 
+@MainActor
+private final class FixtureWatchdogClock {
+    var now: TimeInterval = 0
+    private(set) var issued = 0
+    private var pending: [Int: CheckedContinuation<Void, Never>] = [:]
+
+    func sleep(_ nanoseconds: UInt64) async {
+        issued += 1
+        let ticket = issued
+        await withCheckedContinuation { pending[ticket] = $0 }
+    }
+
+    func fire(_ ticket: Int) { pending.removeValue(forKey: ticket)?.resume() }
+
+    func finish() {
+        let saved = pending
+        pending.removeAll()
+        for item in saved.values { item.resume() }
+    }
+}
+
 @main
 struct TranslationLoopFixture {
     @MainActor static func wait(_ label: String, _ condition: () -> Bool) async throws {
@@ -111,32 +132,40 @@ struct TranslationLoopFixture {
         defer { next.cancel() }
         recovery.receive(epoch: "next", sequence: 1, text: "new video cue")
         try await wait("new video did not translate with a fresh engine") { recovery.rendered?.epoch == "next" }
-        let paused = LocalCaptions(watchdogDelay: 300_000_000, watchdogFreshness: 0.18, phraseDelay: 0)
-        defer { paused.reset() }
+        let clock = FixtureWatchdogClock()
+        let paused = LocalCaptions(watchdogDelay: 300_000_000, watchdogFreshness: 0.18, phraseDelay: 0,
+            uptime: { clock.now }, waitForWatchdog: { await clock.sleep($0) })
+        defer { paused.reset(); clock.finish() }
+
         paused.receive(epoch: "before-pause", sequence: 1, text: "paused old cue")
-        try await Task.sleep(nanoseconds: 420_000_000)
+        try await wait("initial watchdog not armed") { clock.issued == 1 }
+        clock.now = 0.42
+        clock.fire(1)
+        try await wait("stale watchdog did not expire") { !paused.hasPendingWatchdog }
         guard paused.restartRevision == 0 else {
             throw FixtureFailure.deadline("translated from an inactive player")
         }
-        // Next cue on the SAME epoch re-arms, then a different JS epoch
-        // takes over without needing a URL change.
-        for n in 2...5 {
-            paused.receive(epoch: "before-pause", sequence: n, text: "resumed cue")
-            try await Task.sleep(nanoseconds: 90_000_000)
-        }
-        guard paused.restartRevision == 1 else {
-            throw FixtureFailure.deadline("watchdog failed to re-arm after a pause")
-        }
+
+        paused.receive(epoch: "before-pause", sequence: 2, text: "resumed cue")
+        try await wait("resume did not schedule watchdog") { clock.issued == 2 }
+        clock.now = 0.68
+        paused.receive(epoch: "before-pause", sequence: 3, text: "fresh resumed cue")
+        clock.now = 0.72
+        clock.fire(2)
+        try await wait("watchdog failed to re-arm after a pause") { paused.restartRevision == 1 && clock.issued == 3 }
+
         paused.reset()
         paused.receive(epoch: "old-js-epoch", sequence: 1, text: "old player")
-        try await Task.sleep(nanoseconds: 90_000_000)
-        for n in 1...4 {
-            paused.receive(epoch: "new-js-epoch", sequence: n, text: "new player")
-            try await Task.sleep(nanoseconds: 90_000_000)
-        }
-        guard paused.restartRevision == 2 else {
-            throw FixtureFailure.deadline("new JS epoch failed to re-arm watchdog")
-        }
+        try await wait("old epoch did not schedule watchdog") { clock.issued == 4 }
+        paused.receive(epoch: "new-js-epoch", sequence: 1, text: "new player")
+        try await wait("new epoch did not schedule watchdog") { clock.issued == 5 }
+        clock.fire(3)
+        clock.fire(4)
+        clock.now = 1.0
+        paused.receive(epoch: "new-js-epoch", sequence: 2, text: "new player still active")
+        clock.now = 1.02
+        clock.fire(5)
+        try await wait("new JS epoch failed to re-arm watchdog") { paused.restartRevision == 2 }
         let manual = LocalCaptions(phraseDelay: 0)
         defer { manual.reset() }
         manual.receive(epoch: "old-manual-epoch", sequence: 1, text: "old cue")

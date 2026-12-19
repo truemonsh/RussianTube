@@ -71,6 +71,8 @@ final class LocalCaptions: ObservableObject {
     private enum EnginePhase { case idle, preparing, ready, translating }
     private var enginePhase: EnginePhase = .idle
     private var watchdog: Task<Void, Never>?
+    private let waitForWatchdog: @MainActor (UInt64) async throws -> Void
+    var hasPendingWatchdog: Bool { watchdog != nil }
     private var restartSpent = false
     private let watchdogDelay: UInt64
     private let preparationDelay: UInt64
@@ -80,8 +82,12 @@ final class LocalCaptions: ObservableObject {
 
     init(watchdogDelay: UInt64 = 10_000_000_000, preparationDelay: UInt64 = 30_000_000_000,
          watchdogFreshness: TimeInterval = 5, phraseDelay: UInt64 = 650_000_000,
-         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         waitForWatchdog: @escaping @MainActor (UInt64) async throws -> Void = {
+             try await Task.sleep(nanoseconds: $0)
+         }) {
         self.uptime = uptime
+        self.waitForWatchdog = waitForWatchdog
         self.phraseDelay = phraseDelay
         self.watchdogDelay = watchdogDelay
         self.preparationDelay = preparationDelay
@@ -207,9 +213,10 @@ final class LocalCaptions: ObservableObject {
     private func watchForStall() {
         guard watchdog == nil, !failed, stage != .stalled, let playback = epoch else { return }
         let delay = enginePhase == .preparing ? preparationDelay : watchdogDelay
+        let wait = waitForWatchdog
         watchdog = Task { @MainActor [weak self] in
-            do { try await Task.sleep(nanoseconds: delay) } catch { return }
-            guard let self, self.epoch == playback else { return }
+            do { try await wait(delay) } catch { return }
+            guard !Task.isCancelled, let self, self.epoch == playback else { return }
             self.watchdog = nil
             guard !self.failed, let latest = self.latest,
                   self.uptime() - latest.receivedAt <= self.watchdogFreshness,
