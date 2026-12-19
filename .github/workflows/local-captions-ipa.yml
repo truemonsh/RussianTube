@@ -1,4 +1,4 @@
-name: RussianTube Shorts fallback player QA
+name: RussianTube Shorts fallback ownership QA
 
 on:
   push:

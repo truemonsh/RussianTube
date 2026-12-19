@@ -164,6 +164,8 @@ function fixture(layout = 'mobile-only') {
             second.getBoundingClientRect = () => rect(ambiguousMedia || shortBActive);
         },
         foreignFrame(value) { foreignFrame = value; },
+        bareBody() { video.parentElement = {...ownedRoot,tagName:'BODY'}; },
+        anotherVisibleVideoInRoot() { wrapper.querySelectorAll = q => q === 'video' ? [video,second] : []; },
         setCaption(value) { caption = value; },
         setHidden(value) { hidden = value; events.visibilitychange(); },
         advance(ms = 120) { now += ms; timers[0](); },
@@ -600,3 +602,13 @@ console.log('Viewport-painted AX-hidden Shorts, non-sensitive diagnostic statuse
     assert.equal(f.render(current),false);
 }
 console.log('Generic visible paused player, preloaded ambiguity, route swipes and strictly scoped frames passed');
+
+for (const shallowRoot of ['bareBody','anotherVisibleVideoInRoot']) {
+    const f = fixture('shorts-orphan');
+    f[shallowRoot]();
+    f.api.setEnabled(true);
+    f.advance();
+    f.advance();
+    assert.equal(f.lastCue(),undefined,
+        'Do not borrow global captions or captions in an ancestor shared by unrelated painted videos');
+}

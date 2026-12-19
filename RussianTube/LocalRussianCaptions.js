@@ -130,16 +130,19 @@
     };
     const nearbyMediaRoot = video => {
         const match = video.closest(shortsPlayerRoot);
-        if (match) return match;
+        const ownsOnlyVideo = node => {
+            const videos = [...node.querySelectorAll('video')].filter(painted);
+            return videos.length === 1 && videos[0] === video;
+        };
+        if (match && ownsOnlyVideo(match)) return match;
         const first = video.parentElement;
         if (!first) return null;
-        let root = first;
+        let root = null;
         // Captions can be siblings of the video wrapper. Stop at the nearest narrow branch;
         // never read body/document-level caption text or mix two videos in a shared ancestor.
         for (let i=0, next=first; i<3 && next && !/^(?:HTML|BODY|MAIN)$/i.test(next.tagName || '');
              i++, next=next.parentElement) {
-            const media = [...next.querySelectorAll('video')];
-            if (media.length !== 1 || media[0] !== video) break;
+            if (!ownsOnlyVideo(next)) break;
             root = next;
             if (next.querySelector('.ytp-caption-segment,.ytp-caption-window-container')) break;
         }
