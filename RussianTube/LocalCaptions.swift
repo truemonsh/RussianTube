@@ -277,6 +277,64 @@ final class LocalCaptions: ObservableObject {
     }
 
     @Published private(set) var shortsCapture: ShortsCapture = .notConnected
+    @Published private(set) var shortsDiagnosticsEnabled = false
+    @Published private(set) var shortsCopyRevision = 0
+    @Published private(set) var shortsCopyResult: String?
+
+    func setShortsDiagnosticsEnabled(_ value: Bool) {
+        guard shortsDiagnosticsEnabled != value else { return }
+        shortsDiagnosticsEnabled = value
+        shortsCopyResult = nil
+    }
+
+    func requestShortsDiagnosticsCopy() {
+        guard shortsDiagnosticsEnabled else { return }
+        shortsCopyResult = nil
+        shortsCopyRevision += 1
+    }
+
+    func acknowledgeShortsDiagnosticsCopy(_ copied: Bool, revision: Int) {
+        guard shortsDiagnosticsEnabled, revision == shortsCopyRevision else { return }
+        shortsCopyResult = copied ? "Диагностика скопирована" : "Диагностика ещё не получена"
+    }
+
+    static func safeShortsReport(_ raw: [String: Any], translation: Stage,
+                                 version: String? = nil, build: String? = nil) -> String? {
+        // Never serialize the incoming dictionary. Every display field is explicitly typed
+        // and either numeric or an allowlisted value. Rogue page keys are ignored.
+        func enumeration(_ key: String, _ allowed: Set<String>) -> String? {
+            guard let value = raw[key] as? String, allowed.contains(value) else { return nil }
+            return value
+        }
+        func count(_ key: String, max: Int = 999_999) -> Int? {
+            guard let value = raw[key] as? Int, value >= 0, value <= max else { return nil }
+            return value
+        }
+        func versionLabel(_ candidate: String?) -> String {
+            guard let candidate, candidate.count <= 16,
+                  candidate.range(of: #"^[0-9]+(?:\.[0-9]+)*$"#, options: .regularExpression) != nil
+            else { return "—" }
+            return candidate
+        }
+        guard let stage = enumeration("stage", ["start","route","no-player","player-busy","awaiting-route","source","no-source"]),
+              let source = enumeration("source", ["none","player","card","portal","textTrack"]),
+              let selection = enumeration("selection", ["none","card","mobile-host","visible-video","same-origin-frame"]),
+              let playback = enumeration("playback", ["none","loading","paused","playing","seeking","ended"]),
+              let cards = count("cards", max: 999), let eligible = count("eligible", max: 999),
+              let videos = count("videos", max: 999), let frames = count("frames", max: 999),
+              let visibility = count("visiblePercent", max: 100), let captured = count("captured"),
+              let queued = count("queued"), let painted = count("painted"), let rejected = count("rejected"),
+              let recoveries = count("recoveries") else { return nil }
+        return """
+        RussianTube \(versionLabel(version)) (\(versionLabel(build))) · Shorts
+        Player: \(selection); \(playback); visible \(visibility)%
+        Reel tags: \(cards); video elements: \(videos); frames: \(frames); candidates: \(eligible)
+        Capture: \(stage); provider: \(source)
+        Translation: \(translation.rawValue)
+        Cues: captured \(captured); queued \(queued); painted \(painted); rejected \(rejected)
+        Recovery probes: \(recoveries)
+        """
+    }
 
     func clearShortsCapture() {
         if shortsCapture != .notConnected { shortsCapture = .notConnected }

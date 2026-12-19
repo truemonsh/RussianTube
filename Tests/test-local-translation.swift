@@ -103,6 +103,24 @@ struct TranslationLoopFixture {
             throw FixtureFailure.deadline("glossary or numeric safety produced an unsafe result")
         }
         let diagnostics = LocalCaptions()
+        let marker = "Opaque_caption_cookie_bearer_https://private.invalid/watch?v=short000001"
+        var rawDiagnostics: [String: Any] = [
+            "stage": "source", "source": "card", "selection": "card", "playback": "paused",
+            "cards": 3, "eligible": 1, "videos": 2, "frames": 0, "visiblePercent": 98,
+            "captured": 14, "queued": 2, "painted": 11, "rejected": 1, "recoveries": 3,
+            "caption": marker, "currentSrc": marker, "url": marker, "token": marker, "videoId": marker
+        ]
+        guard let report = LocalCaptions.safeShortsReport(rawDiagnostics, translation: .waiting,
+                 version: "2.0", build: marker), report.contains("visible 98%"),
+              report.contains("captured 14"), !report.contains(marker), !report.contains("private.invalid")
+        else { throw FixtureFailure.deadline("safe diagnostics projection leaked or dropped metrics") }
+        rawDiagnostics["source"] = marker
+        guard LocalCaptions.safeShortsReport(rawDiagnostics, translation: .waiting) == nil
+        else { throw FixtureFailure.deadline("allowed unsanitized page text as provider") }
+        rawDiagnostics["source"] = "card"
+        rawDiagnostics["visiblePercent"] = 101
+        guard LocalCaptions.safeShortsReport(rawDiagnostics, translation: .waiting) == nil
+        else { throw FixtureFailure.deadline("allowed an out-of-range diagnostics field") }
         guard diagnostics.shortsCapture == .notConnected else {
             throw FixtureFailure.deadline("not-connected diagnostic missing")
         }

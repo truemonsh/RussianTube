@@ -35,6 +35,49 @@
     let blockedReuse = null, carryCue = null;
     const heldFrames = [];
     const pending = new Map();
+    const makeShortTrace = () => {
+        let enabled=false, trace;
+        const textEnum = (value,listed) => listed.includes(value) ? value : 'none';
+        const bounded = (x,limit=999999) => Number.isFinite(x) ? Math.min(limit,Math.max(0,Math.round(x))) : 0;
+        const fresh = () => ({stage:'start',source:'none',selection:'none',playback:'none',
+             cards:0, videos:0, frames:0, eligible:0, visiblePercent:0, captured:0, queued:0, painted:0, rejected:0, recoveries:0});
+        return {
+            set(value) {
+                if (typeof value !== 'boolean' || enabled===value) return;
+                enabled=value;
+                trace=value ? fresh() : null;
+            },
+            stage(stage,source) {
+                if (!enabled) return;
+                trace.stage=textEnum(stage,['route','no-player','player-busy','awaiting-route','source','no-source']);
+                trace.source=textEnum(source,['player','card','portal','textTrack']);
+            },
+            candidates(cards,eligible) {
+                if (!enabled) return;
+                trace.cards=bounded(cards,999);
+                trace.eligible=bounded(eligible,999);
+            },
+            select(choice) {
+                if (!enabled) return;
+                trace.videos=bounded(document.querySelectorAll('video').length,999);
+                trace.frames=bounded(document.querySelectorAll('iframe[src]').length,999);
+                trace.selection=textEnum(choice?.selection,['card','mobile-host','visible-video','same-origin-frame']);
+                const video=choice?.video;
+                trace.playback=!video?'none':video.ended?'ended':video.seeking?'seeking':
+                    (video.readyState||0)<2?'loading':video.paused?'paused':'playing';
+                const r=(choice?.frame || video)?.getBoundingClientRect?.();
+                const clipped=r?Math.max(0,Math.min(window.innerWidth,r.right)-Math.max(0,r.left))*
+                    Math.max(0,Math.min(window.innerHeight,r.bottom)-Math.max(0,r.top)):0;
+                trace.visiblePercent=r&&r.width>0&&r.height>0 ? bounded(clipped/(r.width*r.height)*100,100) : 0;
+            },
+            bump(field) {
+                if (!enabled || !['captured','queued','painted','rejected','recoveries'].includes(field)) return;
+                trace[field]=bounded(trace[field]+1);
+            },
+            snapshot() { return enabled ? {...trace} : null; }
+        };
+    };
+    const shortTrace=makeShortTrace();
     const masked = new Map();
     let lastSentAt = -Infinity;
     const page = String(Date.now()) + '-' + Math.random().toString(36).slice(2);
@@ -80,6 +123,7 @@
     let shortStatusKey = '', shortStatusAt = -Infinity;
     const setShortStatus = (stage, source = 'none', explicit = false) => {
         shortStatus = {stage,source,explicit};
+        shortTrace.stage(stage,source);
         const now = Date.now(), key = [watchID(),stage,source,explicit].join(':');
         // One small allowlisted event on a stable change, with a slow heartbeat in case WKWebView
         // updates its URL after a SPA swipe. Never put caption text, URL or media IDs on this event.
@@ -163,14 +207,14 @@
         }
         return root;
     };
-    const mediaFallback = id => {
+    const mediaFallback = (id,cardCount) => {
         const candidates = [...document.querySelectorAll('video')].flatMap(video => {
             const score = centered(video);
             if (!score || video.ended) return [];
             const card = video.closest(shortsRoot);
             if (card && (card.closest('[aria-hidden="true"]') || (routeCardID(card) && routeCardID(card)!==id))) return [];
             const root = nearbyMediaRoot(video);
-            return root ? [{root,mobile:card||root,video,score,explicit:card ? routeCardID(card) : '',fallback:true}] : [];
+            return root ? [{root,mobile:card||root,video,score,explicit:card ? routeCardID(card) : '',fallback:true,selection:'visible-video'}] : [];
         });
         // Only a same-origin, route-matching visible embed qualifies. Do not fetch a frame
         // or attempt to read cross-origin content; the caption scope is its own player root.
@@ -186,9 +230,10 @@
                 const videos = [...inner.querySelectorAll('video')].filter(v => painted(v) && !v.ended);
                 if (videos.length !== 1) continue;
                 const video = videos[0], root = nearbyMediaRoot(video);
-                if (root) candidates.push({root,mobile:root,video,score,explicit:id,fallback:true,frame});
+                if (root) candidates.push({root,mobile:root,video,score,explicit:id,fallback:true,frame,selection:'same-origin-frame'});
             } catch (_) { /* inaccessible or still loading: no candidate */ }
         }
+        shortTrace.candidates(cardCount,candidates.length);
         candidates.sort((a,b)=>b.score-a.score);
         if (!candidates.length || (candidates.length>1 && candidates[1].score>candidates[0].score*.55)) return [];
         return [candidates[0]];
@@ -208,11 +253,12 @@
                 const score = video ? feedVisibility(video) : 0;
                 const explicit = routeCardID(card);
                 return score > 0 && (!explicit || explicit === watchID())
-                    ? [{root, mobile: card, video, score, explicit}] : [];
+                    ? [{root, mobile: card, video, score, explicit, selection:'card'}] : [];
             };
             const cards = [...document.querySelectorAll(shortsRoot)];
             const matches = cards.flatMap(makeShort).sort((a,b) =>
                 Number(!!b.explicit)-Number(!!a.explicit) || b.score-a.score);
+            shortTrace.candidates(cards.length,matches.length);
             if (matches.length) {
                 if (matches[1] && !matches[0].explicit && matches[1].score>matches[0].score*.78) {
                     const confirmed = matches.find(item => lastShortCard?.id===watchID() &&
@@ -229,9 +275,11 @@
                 if (visibleVideos.length !== 1) continue;
                 const video = visibleVideos[0], owner = video.closest(shortsRoot);
                 if (owner && routeCardID(owner) && routeCardID(owner) !== watchID()) continue;
-                return makeShort(host);
+                const selected=makeShort(host).map(item=>({...item,selection:'mobile-host'}));
+                shortTrace.candidates(cards.length,selected.length);
+                return selected;
             }
-            return mediaFallback(watchID());
+            return mediaFallback(watchID(),cards.length);
         }
         const desktop = document.querySelector('#movie_player');
         const mobile = document.querySelector('ytm-player, #player-container-id, #player-container');
@@ -301,6 +349,7 @@
         const id = watchID();
         if (!enabled || !id || document.hidden) { if (scope) reset(); return; }
         const foundPlayers = players();
+        if (isShorts()) shortTrace.select(foundPlayers[0]);
         const candidates = foundPlayers.filter(({root, video}) => !video.seeking && !video.ended && !adPlaying(root));
         const matched = candidates.map(player => ({player, ...capture(player)}));
         // Prefer the root that actually contains the visible source captions.
@@ -400,11 +449,17 @@
         lastText = text;
         const seq = ++serial;
         pending.set(seq, {at: now});
+        if (isShorts()) shortTrace.bump('captured');
         send({kind: 'cue', epoch: epoch(), sequence: String(seq), text});
     };
     window.rtLocalRussian = {
         shortStatus() { return isShorts() ? {...shortStatus} : {stage:'not-short'}; },
         shortLifecycleStatus() { return shortLifecycle.debug(); },
+        setShortDiagnostics(value) {
+            shortTrace.set(isShorts() && value===true);
+            if (isShorts() && value===true) shortLifecycle.refreshDiagnostics();
+        },
+        copyShortDiagnostics() { return isShorts() ? shortTrace.snapshot() : null; },
         restart() {
             if (!enabled) return false;
             reset();
@@ -437,11 +492,15 @@
             const source = pending.get(seq);
             if (!scope || epoch() !== sourceEpoch || !Number.isSafeInteger(seq) ||
                 seq <= lastShown || !source || typeof translated !== 'string' ||
-                !/[а-яё]/i.test(translated) || translated.length > 850) return false;
+                !/[а-яё]/i.test(translated) || translated.length > 850) {
+                if (isShorts()) shortTrace.bump('rejected');
+                return false;
+            }
             const now = Date.now();
             if (overlay && overlay.style.visibility !== 'hidden' && now - lastPaint < MIN_REPLACE_MS) {
                 if (!heldFrames.some(item => item.seq === seq)) {
                     heldFrames.push({sourceEpoch, seq, translated});
+                    if (isShorts()) shortTrace.bump('queued');
                     heldFrames.sort((a,b) => a.seq - b.seq);
                     if (heldFrames.length > MAX_HELD_FRAMES) heldFrames.shift();
                 }
@@ -472,6 +531,7 @@
             overlayMediaUntil = isShorts() && Number.isFinite(scope.video.currentTime)
                 ? scope.video.currentTime + DISPLAY_MS / 1000 : null;
             lastPaint = now;
+            if (isShorts()) shortTrace.bump('painted');
             return true;
         }
     };
@@ -723,7 +783,10 @@
             if (!scope && fallbackSeen?.id === route && checkedFallback !== fallbackSeen) {
                 checkedFallback = fallbackSeen;
                 schedule(150); // Exactly one confirmation for a genuinely observed, late fallback.
-            } else if (!scope && retries < delays.length) schedule(delays[retries++]);
+            } else if (!scope && retries < delays.length) {
+                shortTrace.bump('recoveries');
+                schedule(delays[retries++]);
+            }
             else if (scope && job && !job.done && job.phase !== 'open' && now() <= job.until)
                 schedule(Math.max(100,job.next-now()));
             else if (scope && job && !job.done && retries < delays.length && now() <= job.until)
@@ -758,6 +821,7 @@
         }
         return {supported,stateChanged,heartbeat,
             trailingCue(delay) { schedule(delay,true); },
+            refreshDiagnostics() { schedule(0); },
             manual() { retries=0; checkedFallback=null; schedule(0); },
             pagehide() { suspended=true; stateChanged(); },
             pageshow() { suspended=false; stateChanged(); },

@@ -317,3 +317,44 @@ function fixture() {
     assert.notEqual(f.cue().epoch,verified.epoch);
 }
 console.log('Shorts event lifecycle: 30 swipes, delayed DOM, quiet SPA navigation, pause, seek, track, background and observer disposal passed');
+
+{
+    const f=fixture(), card=f.mk(0);
+    card.v.paused=true;
+    card.v.currentSrc='https://private.invalid/watch?cookie=DO_NOT_LEAK';
+    card.setCaption('English sensitive sample DO_NOT_LEAK');
+    f.api.setEnabled(true);
+    f.swap(card);
+    f.advance(120);
+    assert.equal(f.api.copyShortDiagnostics(),null,'Trace is opt-in');
+    f.api.setShortDiagnostics(true);
+    f.advance(120);
+    card.setCaption('English after consent DO_NOT_LEAK');
+    f.mutation(card.line);
+    f.advance(120);
+    assert.equal(f.render(f.cue()),true);
+    const trace=f.api.copyShortDiagnostics();
+    assert.deepEqual(Object.keys(trace).sort(),
+        ['captured','cards','eligible','frames','painted','playback','queued','recoveries','rejected',
+            'selection','source','stage','videos','visiblePercent'].sort());
+    assert.equal(trace.playback,'paused');
+    assert.equal(trace.selection,'card');
+    assert.equal(trace.captured,1);
+    assert.equal(trace.painted,1);
+    assert.ok(!JSON.stringify(trace).match(/private|cookie|DO_NOT_LEAK|short000000|English/i));
+    trace.stage='spoofed'; // Snapshot is an isolated projection; exporting does not mutate live metrics.
+    assert.equal(f.api.copyShortDiagnostics().stage,'source');
+    f.api.setShortDiagnostics(false);
+    assert.equal(f.api.copyShortDiagnostics(),null,'Disabling discards retained information');
+    f.api.setShortDiagnostics(true);
+    assert.equal(f.api.copyShortDiagnostics().captured,0);
+    const old=f.cue(), next=f.mk(1);
+    card.move(-810);f.swap(next,[card]);f.navigate(next);
+    f.advance(180);
+    assert.equal(f.render(old),false);
+    assert.equal(f.api.copyShortDiagnostics().rejected,1,'Counts stale replay without keeping the old result');
+    f.loc.pathname='/watch'; f.loc.search='?v='+next.id;
+    f.win.fire('popstate');f.advance(240);
+    assert.equal(f.api.copyShortDiagnostics(),null,'Regular watch routes cannot export Shorts traces');
+}
+console.log('Opt-in diagnostics snapshot: bounded allowlist, local replay, zero identifiers or caption payload');

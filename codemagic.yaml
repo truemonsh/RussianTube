@@ -74,6 +74,7 @@ workflows:
           
           cat > RussianTube/ContentView.swift <<'SWIFT'
           import SafariServices
+          import UIKit
           import SwiftUI
           import WebKit
           
@@ -157,6 +158,9 @@ workflows:
                       }
                       YouTubeBrowser(searchRequest: searchRequest, enabled: enabled, desktopMode: desktopMode, local: local) { url in
                           if currentWatchURL != url {
+                              if url?.path.hasPrefix("/shorts/") != true {
+                                  local.setShortsDiagnosticsEnabled(false)
+                              }
                               if let url {
                                   // Keep the first session and temporary search routes distinct from real video changes.
                                   if let previous = lastTranslationVideoURL, previous != url, wantsLocalRussian {
@@ -216,6 +220,22 @@ workflows:
                                           .font(.footnote)
                                           .foregroundStyle(.secondary)
                                           .accessibilityIdentifier("shorts-capture-status")
+                                  }
+                              }
+                              if watchURL?.path.hasPrefix("/shorts/") == true {
+                                  Toggle("Запись диагностики Shorts", isOn: Binding(
+                                      get: { local.shortsDiagnosticsEnabled },
+                                      set: { local.setShortsDiagnosticsEnabled($0) }))
+                                      .accessibilityIdentifier("shorts-diagnostics-opt-in")
+                                  if local.shortsDiagnosticsEnabled {
+                                      Button("Скопировать диагностику") { local.requestShortsDiagnosticsCopy() }
+                                          .accessibilityIdentifier("copy-shorts-diagnostics")
+                                      Text("Только локальные счётчики и состояния. Без ссылок и текста субтитров.")
+                                          .font(.footnote)
+                                          .foregroundStyle(.secondary)
+                                      if let result = local.shortsCopyResult {
+                                          Text(result).font(.footnote)
+                                      }
                                   }
                               }
                               Text("Если у ролика нет английских или русских субтитров, приложение не может их перевести.")
@@ -302,8 +322,44 @@ workflows:
                   var lastFrameKey: String?
                   var appliedManualRestart = 0
                   var manualRestartInFlight: UUID?
+                  var previousShortsDiagnostics: Bool?
+                  var appliedShortsCopy = 0
+
+                  func syncDiagnostics(_ view: WKWebView, force: Bool) {
+                      guard let local else { return }
+                      let wantsCapture = local.shortsDiagnosticsEnabled
+                      if force || wantsCapture != previousShortsDiagnostics {
+                          previousShortsDiagnostics = wantsCapture
+                          view.evaluateJavaScript("window.rtLocalRussian?.setShortDiagnostics(\(wantsCapture ? "true" : "false"))")
+                      }
+                      let revision = local.shortsCopyRevision
+                      guard wantsCapture, revision > appliedShortsCopy else { return }
+                      appliedShortsCopy = revision
+                      view.evaluateJavaScript("window.rtLocalRussian?.copyShortDiagnostics()") { [weak self, weak view] result, error in
+                          guard let local = self?.local, local.shortsDiagnosticsEnabled,
+                                self?.appliedShortsCopy == revision, local.shortsCopyRevision == revision else { return }
+                          let onShort: Bool
+                          if let url = view?.url, let canonical = YouTubeBrowser.canonicalWatchURL(url) {
+                              onShort = canonical.path.hasPrefix("/shorts/")
+                          } else {
+                              onShort = false
+                          }
+                          if error == nil, onShort, let payload = result as? [String: Any],
+                             let safe = LocalCaptions.safeShortsReport(payload, translation: local.stage,
+                                version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                                build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) {
+                              UIPasteboard.general.setItems(
+                                  [[ "public.utf8-plain-text": safe ]],
+                                  options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
+                              local.acknowledgeShortsDiagnosticsCopy(true, revision: revision)
+                          } else {
+                              local.acknowledgeShortsDiagnosticsCopy(false, revision: revision)
+                          }
+                      }
+                  }
 
                   func sync(_ view: WKWebView, force: Bool = false) {
+                      syncDiagnostics(view, force: force)
                       if force {
                           lastFrameKey = nil
                           manualRestartInFlight = nil
@@ -611,6 +667,9 @@ workflows:
                   let captureStatus = app.staticTexts["shorts-capture-status"]
                   XCTAssertTrue(captureStatus.waitForExistence(timeout: 8))
                   XCTAssertEqual(captureStatus.label, "Shorts: Ожидает ответа плеера")
+                  let consent = app.descendants(matching: .any)["shorts-diagnostics-opt-in"]
+                  XCTAssertTrue(consent.exists)
+                  XCTAssertFalse(app.buttons["copy-shorts-diagnostics"].exists, "Copy is opt-in")
                   let open = app.buttons["captions-open-video"]
                   XCTAssertTrue(open.waitForExistence(timeout: 8), "A recognized Short must be openable in the browser")
                   XCTAssertTrue(open.isHittable)
