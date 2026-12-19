@@ -54,6 +54,71 @@ struct TranslationLoopFixture {
         try await wait("direct video switch did not resume translation") {
             state.rendered?.epoch == "direct-video"
         }
-        print("Native loop recovered from a failed cue and translated consecutive video epochs")
+        let recovery = LocalCaptions(watchdogDelay: 200_000_000, preparationDelay: 250_000_000)
+        var releaseOld: CheckedContinuation<String, Never>?
+        let stalled = Task {
+            await recovery.run(prepare: {}, translate: { _ in
+                await withCheckedContinuation { releaseOld = $0 }
+            })
+        }
+        defer {
+            releaseOld?.resume(returning: "Старый ответ")
+            stalled.cancel()
+            recovery.reset()
+        }
+        recovery.receive(epoch: "stall", sequence: 1, text: "blocked cue")
+        try await wait("stalled Apple request did not begin") { releaseOld != nil }
+        recovery.receive(epoch: "stall", sequence: 2, text: "fresh cue")
+        try await wait("stalled request did not request exactly one replacement") {
+            recovery.restartRevision == 1
+        }
+        let replacement = Task {
+            await recovery.run(prepare: {}, translate: { _ in "Свежий ответ" })
+        }
+        defer { replacement.cancel() }
+        try await wait("replacement lost newest cue") { recovery.rendered?.sequence == 2 }
+        releaseOld?.resume(returning: "Старый ответ")
+        releaseOld = nil
+        await stalled.value
+        guard recovery.rendered?.text == "Свежий ответ", recovery.restartRevision == 1 else {
+            throw FixtureFailure.deadline("late result disturbed the replacement session")
+        }
+        recovery.restartForVideo()
+        guard recovery.rendered == nil, recovery.restartRevision == 2 else {
+            throw FixtureFailure.deadline("new video did not clear the old engine")
+        }
+        let next = Task {
+            await recovery.run(prepare: {}, translate: { _ in "Следующий ролик" })
+        }
+        defer { next.cancel() }
+        recovery.receive(epoch: "next", sequence: 1, text: "new video cue")
+        try await wait("new video did not translate with a fresh engine") { recovery.rendered?.epoch == "next" }
+        let paused = LocalCaptions(watchdogDelay: 300_000_000, watchdogFreshness: 0.18)
+        defer { paused.reset() }
+        paused.receive(epoch: "before-pause", sequence: 1, text: "paused old cue")
+        try await Task.sleep(nanoseconds: 420_000_000)
+        guard paused.restartRevision == 0 else {
+            throw FixtureFailure.deadline("translated from an inactive player")
+        }
+        // Next cue on the SAME epoch re-arms, then a different JS epoch
+        // takes over without needing a URL change.
+        for n in 2...5 {
+            paused.receive(epoch: "before-pause", sequence: n, text: "resumed cue")
+            try await Task.sleep(nanoseconds: 90_000_000)
+        }
+        guard paused.restartRevision == 1 else {
+            throw FixtureFailure.deadline("watchdog failed to re-arm after a pause")
+        }
+        paused.reset()
+        paused.receive(epoch: "old-js-epoch", sequence: 1, text: "old player")
+        try await Task.sleep(nanoseconds: 90_000_000)
+        for n in 1...4 {
+            paused.receive(epoch: "new-js-epoch", sequence: n, text: "new player")
+            try await Task.sleep(nanoseconds: 90_000_000)
+        }
+        guard paused.restartRevision == 2 else {
+            throw FixtureFailure.deadline("new JS epoch failed to re-arm watchdog")
+        }
+        print("Native loop recovered from a failed cue and a stalled request, ignored stale results, and translated consecutive videos")
     }
 }

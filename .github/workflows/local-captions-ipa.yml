@@ -27,7 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git hash-object --no-filters codemagic.yaml)" = 53d85ce1c5230e32581f42775bca30850e7252d5
+          test "$(git hash-object --no-filters codemagic.yaml)" = 43ec364e9cd4e8ff1ca7159b64acc21e06871a28
           test -f RussianTube/LocalCaptions.swift
           test -f RussianTube/LocalRussianCaptions.js
           git rev-parse HEAD
@@ -66,7 +66,7 @@ jobs:
           bash "$RUNNER_TEMP/russiantube-codemagic/1.sh"
           node Tests/test-live-shorts-layout.cjs
 
-      - name: Exercise native translation loop recovery
+      - name: Exercise blocked translation and new-video recovery
         timeout-minutes: 5
         shell: bash
         run: |

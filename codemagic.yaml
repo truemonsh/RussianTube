@@ -82,7 +82,7 @@ workflows:
               @StateObject private var local = LocalCaptions()
 
               private var translationEnabled: Bool {
-                  wantsLocalRussian && hasOpenedVideo && !isOfflineFixture
+                  wantsLocalRussian && lastTranslationVideoURL != nil && !isOfflineFixture
               }
 
               private var enabled: Bool {
@@ -102,7 +102,7 @@ workflows:
               @State private var showSearch = false
               @State private var showCaptions = false
               @State private var currentWatchURL: URL?
-              @State private var hasOpenedVideo = false
+              @State private var lastTranslationVideoURL: URL?
               @State private var query = ""
               @State private var searchRequest: SearchRequest?
           
@@ -157,10 +157,15 @@ workflows:
                       }
                       YouTubeBrowser(searchRequest: searchRequest, enabled: enabled, desktopMode: desktopMode, local: local) { url in
                           if currentWatchURL != url {
-                              // Keep the translator alive through search and home. The JS playback epoch
-                              // independently drops old captions on direct video-to-video transitions.
-                              if url == nil { local.clearForNavigation() }
-                              else { hasOpenedVideo = true }
+                              if let url {
+                                  // Keep the first session and temporary search routes distinct from real video changes.
+                                  if let previous = lastTranslationVideoURL, previous != url, wantsLocalRussian {
+                                      local.restartForVideo()
+                                  }
+                                  lastTranslationVideoURL = url
+                              } else {
+                                  local.clearForNavigation()
+                              }
                               currentWatchURL = url
                           }
                       }

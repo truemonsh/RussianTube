@@ -15,6 +15,11 @@ final class LocalCaptions: ObservableObject {
     enum Stage: String {
         case waiting = "Ожидает английскую реплику"
         case captured = "Английская реплика получена"
+        case preparing = "Apple готовит перевод с английского на русский"
+        case translating = "Apple переводит английскую реплику"
+        case restarting = "Перезапускаем перевод после задержки"
+        case stalled = "Перевод Apple не ответил после перезапуска"
+        case late = "Реплика переведена с задержкой и пропущена"
         case cueRetry = "Не удалось перевести реплику. Продолжаем со следующей."
         case translated = "Перевод Apple получен"
         case displayed = "Плеер принял русскую реплику"
@@ -25,6 +30,21 @@ final class LocalCaptions: ObservableObject {
     @Published private(set) var rendered: Frame?
     @Published private(set) var stage: Stage = .waiting
     @Published private(set) var failed = false
+    @Published private(set) var restartRevision = 0
+    private enum EnginePhase { case idle, preparing, ready, translating }
+    private var enginePhase: EnginePhase = .idle
+    private var watchdog: Task<Void, Never>?
+    private var restartSpent = false
+    private let watchdogDelay: UInt64
+    private let preparationDelay: UInt64
+    private let watchdogFreshness: TimeInterval
+
+    init(watchdogDelay: UInt64 = 10_000_000_000, preparationDelay: UInt64 = 30_000_000_000,
+         watchdogFreshness: TimeInterval = 5) {
+        self.watchdogDelay = watchdogDelay
+        self.preparationDelay = preparationDelay
+        self.watchdogFreshness = watchdogFreshness
+    }
     private var epoch: String?
     private var highestReceived = 0
     private var highestPublished = 0
@@ -45,8 +65,40 @@ final class LocalCaptions: ObservableObject {
         let frame = Frame(epoch: sourceEpoch, sequence: sequence, text: text)
         let cue = Cue(frame: frame, receivedAt: ProcessInfo.processInfo.systemUptime)
         latest = cue
-        if stage == .waiting { stage = .captured }
+        if stage == .waiting { stage = enginePhase == .preparing ? .preparing : .captured }
         sink?.yield(cue)
+        watchForStall()
+    }
+
+    private func watchForStall() {
+        guard watchdog == nil, !failed, stage != .stalled, let playback = epoch else { return }
+        let delay = enginePhase == .preparing ? preparationDelay : watchdogDelay
+        watchdog = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            guard let self, self.epoch == playback else { return }
+            self.watchdog = nil
+            guard !self.failed, let latest = self.latest,
+                  ProcessInfo.processInfo.systemUptime - latest.receivedAt <= self.watchdogFreshness,
+                  latest.frame.sequence > self.highestPublished else { return }
+            if self.restartSpent {
+                self.stage = .stalled
+                return
+            }
+            self.restartSpent = true
+            self.stopEngine()
+            self.stage = .restarting
+            self.restartRevision += 1
+            self.watchForStall()
+        }
+    }
+
+    private func stopEngine() {
+        watchdog?.cancel()
+        watchdog = nil
+        sink?.finish()
+        sink = nil
+        streamID = nil
+        enginePhase = .idle
     }
 
     func invalidate(epoch sourceEpoch: String) {
@@ -62,7 +114,8 @@ final class LocalCaptions: ObservableObject {
     }
 
     @available(iOS 18.0, *)
-    @MainActor func run(_ session: TranslationSession) async {
+    @MainActor func run(_ session: TranslationSession, revision: Int) async {
+        guard revision == restartRevision else { return }
         await run(prepare: { try await session.prepareTranslation() },
                   translate: { try await session.translate($0).targetText })
     }
@@ -77,13 +130,24 @@ final class LocalCaptions: ObservableObject {
             if let latest { continuation.yield(latest) }
         }
         defer {
-            if streamID == id { sink?.finish(); sink = nil; streamID = nil }
+            if streamID == id {
+                stopEngine()
+                watchForStall()
+            }
         }
         var cache: [String: String] = [:]
         do {
+            enginePhase = .preparing
+            watchdog?.cancel()
+            watchdog = nil
+            if latest != nil { stage = .preparing; watchForStall() }
             try await prepare()
             guard !Task.isCancelled, streamID == id else { return }
+            enginePhase = .ready
             failed = false
+            watchdog?.cancel()
+            watchdog = nil
+            if latest != nil { stage = .captured; watchForStall() }
             for await cue in stream {
                 guard !Task.isCancelled, streamID == id else { return }
                 let frame = cue.frame
@@ -95,9 +159,12 @@ final class LocalCaptions: ObservableObject {
                     result = cached
                 } else {
                     do {
+                        enginePhase = .translating
+                        if stage != .displayed && stage != .translated { stage = .translating }
                         result = try await translate(frame.text)
                     } catch {
                         guard !Task.isCancelled, streamID == id else { return }
+                        enginePhase = .ready
                         if epoch == frame.epoch { stage = .cueRetry }
                         continue
                     }
@@ -105,11 +172,18 @@ final class LocalCaptions: ObservableObject {
                     cache[frame.text] = result
                 }
                 guard !Task.isCancelled, streamID == id else { return }
-                guard epoch == frame.epoch, frame.sequence > highestPublished,
-                      ProcessInfo.processInfo.systemUptime - cue.receivedAt <= maxAge else { continue }
+                enginePhase = .ready
+                guard epoch == frame.epoch, frame.sequence > highestPublished else { continue }
+                guard ProcessInfo.processInfo.systemUptime - cue.receivedAt <= maxAge else {
+                    if stage != .displayed { stage = .late }
+                    continue
+                }
+                watchdog?.cancel()
+                watchdog = nil
                 highestPublished = frame.sequence
                 if stage != .displayed && stage != .translated { stage = .translated }
                 rendered = Frame(epoch: frame.epoch, sequence: frame.sequence, text: result)
+                if highestReceived > frame.sequence { watchForStall() }
             }
         } catch {
             if !Task.isCancelled, streamID == id { failed = true }
@@ -117,6 +191,8 @@ final class LocalCaptions: ObservableObject {
     }
 
     private func clearPlayback() {
+        watchdog?.cancel()
+        watchdog = nil
         epoch = nil
         highestReceived = 0
         highestPublished = 0
@@ -126,29 +202,40 @@ final class LocalCaptions: ObservableObject {
         if stage != .waiting { stage = .waiting }
     }
 
+    @MainActor func restartForVideo() {
+        stopEngine()
+        clearPlayback()
+        failed = false
+        restartSpent = false
+        restartRevision += 1
+    }
+
     @MainActor func clearForNavigation() {
         clearPlayback()
     }
 
     func reset() {
-        sink?.finish()
-        sink = nil
-        streamID = nil
+        stopEngine()
         clearPlayback()
         failed = false
+        restartSpent = false
     }
 }
 
 @available(iOS 18.0, *)
 struct CaptionTranslationTask: ViewModifier {
     let enabled: Bool
-    let captions: LocalCaptions
+    @ObservedObject var captions: LocalCaptions
     @State private var configuration: TranslationSession.Configuration?
 
     func body(content: Content) -> some View {
-        content
+        let revision = captions.restartRevision
+        return content
             .translationTask(configuration) { session in
-                await captions.run(session)
+                await captions.run(session, revision: revision)
+            }
+            .onChange(of: revision) { _, _ in
+                if enabled { configuration?.invalidate() }
             }
             .onChange(of: enabled, initial: true) { _, value in
                 configuration = value ? .init(source: .init(identifier: "en"),
