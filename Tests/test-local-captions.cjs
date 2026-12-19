@@ -155,8 +155,9 @@ console.log('Local Russian captions: 4 layouts, rapid/mixed delays, epoch resets
     assert.equal(before.text, 'Hello there', 'Only the viewport-active Short provides its cue');
     assert.equal(f.render(before), true);
     assert.equal(f.box.style.top, 'auto');
-    assert.equal(f.box.style.height, '2.48em');
-    assert.equal(f.box.firstChild.style.webkitLineClamp, '2');
+    assert.equal(f.box.style.minHeight, '2.48em');
+    assert.equal(f.box.style.height, undefined, 'The caption grows with the wrapped text');
+    assert.equal(f.box.firstChild.style.webkitLineClamp, undefined, 'Long sentences are not clipped');
     f.setCaption('English progressive cue');
     f.advance(120);
     const pending = f.lastCue();
