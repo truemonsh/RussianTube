@@ -149,6 +149,11 @@
         send({kind: 'cue', epoch: epoch(), sequence: String(seq), text});
     };
     window.rtLocalRussian = {
+        restart() {
+            if (!enabled) return;
+            reset();
+            sync();
+        },
         setEnabled(value) {
             if (enabled === value) return;
             enabled = value;

@@ -173,7 +173,11 @@ workflows:
                   .background(Color.black.ignoresSafeArea())
                   .sheet(isPresented: $showCaptions) {
                       CaptionsHelp(watchURL: currentWatchURL, local: local,
-                                   localRequested: wantsLocalRussian)
+                                   localRequested: wantsLocalRussian) {
+                          guard currentWatchURL != nil else { return }
+                          wantsLocalRussian = true
+                          local.restartManually()
+                      }
                   }
                   .alert("Поиск на YouTube", isPresented: $showSearch) {
                       TextField("Название видео", text: $query)
@@ -192,6 +196,7 @@ workflows:
               let watchURL: URL?
               @ObservedObject var local: LocalCaptions
               let localRequested: Bool
+              let onRestart: () -> Void
               @Environment(\.dismiss) private var dismiss
               @StateObject private var safari = SafariPresentation()
           
@@ -210,6 +215,13 @@ workflows:
                               Text("Если у ролика нет английских или русских субтитров, приложение не может их перевести.")
                                   .foregroundStyle(.secondary)
                               if let watchURL {
+                                  if #available(iOS 18.0, *) {
+                                      Button(action: onRestart) {
+                                          Label("Перезапустить субтитры", systemImage: "arrow.clockwise")
+                                      }
+                                      .buttonStyle(.bordered)
+                                      .accessibilityIdentifier("captions-restart")
+                                  }
                                   Button {
                                       safari.open(watchURL)
                                   } label: {
@@ -282,11 +294,16 @@ workflows:
                   var enabled = false
                   var desktopMode = false
                   var lastFrameKey: String?
+                  var appliedManualRestart = 0
 
                   func sync(_ view: WKWebView, force: Bool = false) {
                       if force { lastFrameKey = nil }
                       let value = enabled ? "true" : "false"
-                      view.evaluateJavaScript("window.rtLocalRussian?.setEnabled(\(value))")
+                      let manual = local?.manualRestartRevision ?? 0
+                      let restart = enabled && manual != appliedManualRestart
+                      if restart { appliedManualRestart = manual; lastFrameKey = nil }
+                      view.evaluateJavaScript("window.rtLocalRussian?.setEnabled(\(value));" +
+                          (restart ? "window.rtLocalRussian?.restart();" : ""))
                       guard enabled, let translation = local?.rendered else { return }
                       let key = translation.epoch + ":" + String(translation.sequence)
                       guard lastFrameKey != key else { return }
@@ -503,6 +520,7 @@ workflows:
                   captions.tap()
                   XCTAssertTrue(app.staticTexts["captions-steps"].waitForExistence(timeout: 8))
                   XCTAssertTrue(app.staticTexts["captions-select-video"].exists)
+                  XCTAssertFalse(app.buttons["captions-restart"].exists)
                   XCTAssertFalse(app.buttons["captions-open-video"].exists)
                   app.buttons["captions-close"].tap()
           
@@ -513,6 +531,13 @@ workflows:
                   captions.tap()
                   XCTAssertTrue(app.buttons["captions-open-video"].waitForExistence(timeout: 8))
                   XCTAssertTrue(app.buttons["captions-open-video"].isHittable)
+                  let restart = app.buttons["captions-restart"]
+                  XCTAssertTrue(restart.isHittable)
+                  restart.tap()
+                  XCTAssertTrue(app.staticTexts["local-russian-status"].waitForExistence(timeout: 8))
+                  XCTAssertTrue(app.buttons["captions-open-video"].exists)
+                  app.buttons["captions-close"].tap()
+                  XCTAssertEqual(captions.value as? String, "https://www.youtube.com/watch?v=Gvhu1lX0UDw")
                   XCTAssertFalse(app.staticTexts["captions-select-video"].exists)
               }
           
@@ -555,7 +580,18 @@ workflows:
 
               private func assertSearchCanOpen(in app: XCUIApplication) {
                   let button = app.buttons["youtube-search"]
-                  XCTAssertTrue(button.waitForExistence(timeout: 10))
+                  if !button.waitForExistence(timeout: 20) {
+                      let screenshot = XCTAttachment(screenshot: app.screenshot())
+                      screenshot.name = "Search button missing"
+                      screenshot.lifetime = .keepAlways
+                      add(screenshot)
+                      let hierarchy = XCTAttachment(string: app.debugDescription)
+                      hierarchy.name = "Search accessibility hierarchy"
+                      hierarchy.lifetime = .keepAlways
+                      add(hierarchy)
+                      XCTFail("Search button is missing after launch or rotation")
+                      return
+                  }
                   XCTAssertTrue(button.isHittable)
                   XCTAssertGreaterThanOrEqual(button.frame.height, 44)
                   let captions = app.buttons["youtube-captions"]

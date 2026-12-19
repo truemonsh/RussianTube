@@ -31,6 +31,8 @@ final class LocalCaptions: ObservableObject {
     @Published private(set) var stage: Stage = .waiting
     @Published private(set) var failed = false
     @Published private(set) var restartRevision = 0
+    @Published private(set) var manualRestartRevision = 0
+    private var lastManualRestart = -Double.infinity
     private enum EnginePhase { case idle, preparing, ready, translating }
     private var enginePhase: EnginePhase = .idle
     private var watchdog: Task<Void, Never>?
@@ -208,6 +210,14 @@ final class LocalCaptions: ObservableObject {
         failed = false
         restartSpent = false
         restartRevision += 1
+    }
+
+    @MainActor func restartManually() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastManualRestart >= 0.8 else { return }
+        lastManualRestart = now
+        restartForVideo()
+        manualRestartRevision += 1
     }
 
     @MainActor func clearForNavigation() {

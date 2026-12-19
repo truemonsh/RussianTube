@@ -119,6 +119,22 @@ struct TranslationLoopFixture {
         guard paused.restartRevision == 2 else {
             throw FixtureFailure.deadline("new JS epoch failed to re-arm watchdog")
         }
+        let manual = LocalCaptions()
+        defer { manual.reset() }
+        manual.receive(epoch: "old-manual-epoch", sequence: 1, text: "old cue")
+        manual.restartManually()
+        manual.restartManually()
+        guard manual.restartRevision == 1, manual.manualRestartRevision == 1,
+              manual.stage == .waiting else {
+            throw FixtureFailure.deadline("manual restart must clear the old cue, even on a double tap")
+        }
+        let rebuilt = Task {
+            await manual.run(prepare: {}, translate: { _ in "Свежая реплика" })
+        }
+        defer { rebuilt.cancel() }
+        manual.receive(epoch: "new-manual-epoch", sequence: 1, text: "recaptured cue")
+        try await wait("manually restarted session did not translate") { manual.rendered?.epoch == "new-manual-epoch" }
+        print("Manual restart clears and recaptures after a single request")
         print("Native loop recovered from a failed cue and a stalled request, ignored stale results, and translated consecutive videos")
     }
 }

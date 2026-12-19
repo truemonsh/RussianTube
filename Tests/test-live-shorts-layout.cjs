@@ -294,3 +294,24 @@ for (const [extra, expected] of [[23,true],[24,true],[29,true],[33,true],[34,fal
     assert.equal(f.render(first), false);
 }
 console.log('Rapid speech + slow response: 5 age boundaries and delayed swipe passed');
+
+{
+    const f = fixture();
+    f.video.paused = true;
+    f.video.currentTime = 87.5;
+    f.api.setEnabled(true);
+    f.advance();
+    const first = f.lastCue();
+    assert.equal(f.render(first), true);
+    f.api.restart();
+    assert.equal(f.text, undefined);
+    f.advance();
+    const current = f.lastCue();
+    assert.notEqual(current.epoch, first.epoch);
+    assert.equal(current.text, first.text);
+    assert.equal(f.render(first), false);
+    assert.equal(f.render(current), true);
+    assert.equal(f.video.paused, true);
+    assert.equal(f.video.currentTime, 87.5);
+}
+console.log('Manual restart recaptures current cue without unpausing or seeking');
