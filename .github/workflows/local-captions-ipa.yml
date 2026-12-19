@@ -17,7 +17,7 @@ concurrency:
 jobs:
   verify-caption-release:
     runs-on: macos-26-intel
-    timeout-minutes: 55
+    timeout-minutes: 68
     steps:
       - uses: actions/checkout@v4
         with:
@@ -102,6 +102,23 @@ jobs:
       - name: Run simulator UI gate
         timeout-minutes: 32
         run: bash "$RUNNER_TEMP/russiantube-codemagic/3.sh"
+
+      - name: Build unsigned iPhone app
+        timeout-minutes: 18
+        run: bash "$RUNNER_TEMP/russiantube-codemagic/4.sh"
+
+      - name: Package and verify unsigned IPA
+        timeout-minutes: 4
+        run: bash "$RUNNER_TEMP/russiantube-codemagic/5.sh"
+
+      - name: Upload unsigned IPA for iPhone testing
+        timeout-minutes: 4
+        uses: actions/upload-artifact@v4
+        with:
+          name: RussianTube-unsigned-IPA
+          path: RussianTube-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Retain simulator diagnostics
         if: always()
