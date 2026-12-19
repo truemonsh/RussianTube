@@ -30,7 +30,7 @@
     const isShorts = () => location.pathname.startsWith('/shorts/');
     let job = null, enabled = false, scope = null, serial = 0, generation = 0;
     let overlay = null, overlayUntil = 0, lastShown = 0, lastText = '', lastPaint = -Infinity;
-    let previousSource = null, lastShortCard = null;
+    let previousSource = null, lastShortCard = null, fallbackSeen = null;
     const heldFrames = [];
     const pending = new Map();
     const masked = new Map();
@@ -118,6 +118,63 @@
         if (h * w < Math.min(r.width,width) * Math.min(r.height,height) * 0.6) return 0;
         return h * w * (video.paused === false ? 2 : 1);
     };
+    const centered = node => {
+        if (!painted(node) || !node.getBoundingClientRect) return 0;
+        const r = node.getBoundingClientRect(), w = window.innerWidth, h = window.innerHeight;
+        if (!(w>0 && h>0 && r.width>=w*.35 && r.height>=h*.36 &&
+            r.left<=w/2 && r.right>=w/2 && r.top<=h/2 && r.bottom>=h/2)) return 0;
+        const area = Math.max(0, Math.min(w,r.right)-Math.max(0,r.left)) *
+            Math.max(0, Math.min(h,r.bottom)-Math.max(0,r.top));
+        if (area < w*h*.26 || area < Math.min(r.width,w)*Math.min(r.height,h)*.60) return 0;
+        return area;
+    };
+    const nearbyMediaRoot = video => {
+        const match = video.closest(shortsPlayerRoot);
+        if (match) return match;
+        const first = video.parentElement;
+        if (!first) return null;
+        let root = first;
+        // Captions can be siblings of the video wrapper. Stop at the nearest narrow branch;
+        // never read body/document-level caption text or mix two videos in a shared ancestor.
+        for (let i=0, next=first; i<3 && next && !/^(?:HTML|BODY|MAIN)$/i.test(next.tagName || '');
+             i++, next=next.parentElement) {
+            const media = [...next.querySelectorAll('video')];
+            if (media.length !== 1 || media[0] !== video) break;
+            root = next;
+            if (next.querySelector('.ytp-caption-segment,.ytp-caption-window-container')) break;
+        }
+        return root;
+    };
+    const mediaFallback = id => {
+        const candidates = [...document.querySelectorAll('video')].flatMap(video => {
+            const score = centered(video);
+            if (!score || video.ended) return [];
+            const card = video.closest(shortsRoot);
+            if (card && (card.closest('[aria-hidden="true"]') || (routeCardID(card) && routeCardID(card)!==id))) return [];
+            const root = nearbyMediaRoot(video);
+            return root ? [{root,mobile:card||root,video,score,explicit:card ? routeCardID(card) : '',fallback:true}] : [];
+        });
+        // Only a same-origin, route-matching visible embed qualifies. Do not fetch a frame
+        // or attempt to read cross-origin content; the caption scope is its own player root.
+        for (const frame of document.querySelectorAll('iframe[src]')) {
+            const score = centered(frame);
+            if (!score) continue;
+            try {
+                const src = new URL(frame.src,location.href);
+                if (src.origin !== location.origin ||
+                    src.pathname.match(/^\/(?:embed|shorts)\/([\w-]{11})\/?$/)?.[1] !== id) continue;
+                const inner = frame.contentDocument;
+                if (!inner || new URL(inner.URL).origin !== location.origin) continue;
+                const videos = [...inner.querySelectorAll('video')].filter(v => painted(v) && !v.ended);
+                if (videos.length !== 1) continue;
+                const video = videos[0], root = nearbyMediaRoot(video);
+                if (root) candidates.push({root,mobile:root,video,score,explicit:id,fallback:true,frame});
+            } catch (_) { /* inaccessible or still loading: no candidate */ }
+        }
+        candidates.sort((a,b)=>b.score-a.score);
+        if (!candidates.length || (candidates.length>1 && candidates[1].score>candidates[0].score*.55)) return [];
+        return [candidates[0]];
+    };
     const players = () => {
         if (isShorts()) {
             const makeShort = card => {
@@ -149,7 +206,7 @@
                 if (owner && routeCardID(owner) && routeCardID(owner) !== watchID()) continue;
                 return makeShort(host);
             }
-            return [];
+            return mediaFallback(watchID());
         }
         const desktop = document.querySelector('#movie_player');
         const mobile = document.querySelector('ytm-player, #player-container-id, #player-container');
@@ -188,6 +245,21 @@
         return eligible ? {text, domLines: domText ? lines : [], source:domText ? source : 'textTrack'}
             : {text: '', domLines: [], source:'none'};
     };
+    const placeOverlay = () => {
+        if (!overlay || !scope) return;
+        const css = overlay.style;
+        if (!scope.fallback) {
+            Object.assign(css,{position:'absolute',left:'8%',right:isShorts()?'18%':'8%',
+                bottom:isShorts()?'max(23%, 6rem)':'max(20%, 4.5rem)'});
+            return;
+        }
+        const rect = scope.video.getBoundingClientRect();
+        const canvas = scope.video.ownerDocument?.defaultView || window;
+        Object.assign(css,{position:'fixed',
+            left:Math.max(0,rect.left+rect.width*.08)+'px',
+            right:Math.max(0,canvas.innerWidth-rect.right+rect.width*.18)+'px',
+            bottom:Math.max(0,canvas.innerHeight-rect.bottom+Math.max(74,rect.height*.22))+'px'});
+    };
     const sync = () => {
         const now = Date.now();
         if (overlay && now >= overlayUntil && overlay.style.visibility !== 'hidden') {
@@ -207,15 +279,31 @@
         const chosen = matched.find(x => x.text) ||
             matched.find(x => x.player.root === scope?.root) || matched[0];
         if (!chosen) {
-            if (isShorts()) setShortStatus(foundPlayers.length ? 'player-busy' : 'no-player');
+            if (isShorts()) {
+                setShortStatus(foundPlayers.length ? 'player-busy' : 'no-player');
+                if (!foundPlayers.length) { fallbackSeen = null; if (scope?.fallback) reset(); }
+            }
             if (scope && (scope.id !== id || scope.video.seeking || scope.video.ended || adPlaying(scope.root))) reset();
             updateMask();
             return; // Brief DOM/layout gaps are not a playback boundary.
         }
-        const {player: {root, video, mobile, explicit}, text, domLines, source} = chosen;
+        const {player: {root, video, mobile, explicit, fallback, frame}, text, domLines, source} = chosen;
         const media = isShorts() ? (video.currentSrc || '') : '';
         if (isShorts()) {
+            if (fallback && (fallbackSeen?.id !== id || fallbackSeen?.video !== video ||
+                             fallbackSeen?.media !== media)) {
+                if (scope) reset();
+                fallbackSeen = {id,video,media};
+                setShortStatus('awaiting-route');
+                return; // Give viewport a second sample after a swipe or embed replacement.
+            }
+            if (!fallback) fallbackSeen = null;
             const old = lastShortCard;
+            if (fallback && old && old.id !== id && explicit !== id && old.video === video && old.media === media) {
+                if (scope) reset();
+                setShortStatus('awaiting-route');
+                return; // URL advanced but this anonymous element still has the outgoing clip loaded.
+            }
             if (old?.id === id && (old.card !== mobile || old.video !== video) &&
                 explicit !== id && old.video !== video && !(media && old.media === media && old.video.isConnected === false)) {
                 if (scope) reset();
@@ -226,17 +314,21 @@
             setShortStatus(text ? 'source' : 'no-source',source,explicit===id);
         } else {
             lastShortCard = null;
+            fallbackSeen = null;
         }
         if (!scope || scope.id !== id || scope.video !== video || scope.media !== media) {
             reset();
-            scope = {id, root, video, media, domLines};
+            scope = {id, root, video, media, domLines, fallback, frame};
         } else {
             scope.root = root;
             scope.domLines = domLines;
+            scope.fallback = fallback;
+            scope.frame = frame;
         }
         updateMask(overlay && overlay.style.visibility === 'visible' ? domLines : []);
         if (overlay && overlay.parentNode !== scope.root &&
             overlay.style.visibility !== 'hidden') scope.root.appendChild(overlay);
+        if (overlay && overlay.style.visibility !== 'hidden') placeOverlay();
         if (isShorts() && previousSource?.id !== id && previousSource?.text === text) return;
         if (text) previousSource = {id, text};
         while (heldFrames.length && now - lastPaint >= MIN_REPLACE_MS) {
@@ -266,6 +358,7 @@
             enabled = value;
             previousSource = null;
             lastShortCard = null;
+            fallbackSeen = null;
             shortStatusAt = -Infinity;
             reset();
             if (job) finish(job);
@@ -303,6 +396,7 @@
                 overlay.appendChild(lines);
                 scope.root.appendChild(overlay);
             }
+            placeOverlay();
             overlay.firstChild.textContent = normalize(translated);
             overlay.style.visibility = 'visible';
             updateMask(scope.domLines);
@@ -341,14 +435,15 @@
         if (Date.now() > j.until) { finish(j); return; }
         const active = activePlayer();
         if (!active) return;
-        const {root, mobile, video} = active;
+        const {root, mobile, video, fallback} = active;
+        if (fallback && (scope?.id !== id || scope.video !== video)) return;
         if (adPlaying(root)) {
             if (!j.opened) j.until = Date.now() + 16000;
             return;
         }
         if (video.readyState < 1 || video.ended) return;
         const rows = [...new Set([...root.querySelectorAll(rowsSelector),
-            ...document.querySelectorAll('ytm-menu-popup-renderer button,ytm-menu-item[role="button"]')])]
+            ...(fallback ? [] : document.querySelectorAll('ytm-menu-popup-renderer button,ytm-menu-item[role="button"]'))])]
             .filter(visible);
         const click = (node, phase) => {
             if (watchID() !== id) return;

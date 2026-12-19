@@ -1,4 +1,4 @@
-name: RussianTube Shorts independent simulator precondition QA
+name: RussianTube Shorts fallback player QA
 
 on:
   push:

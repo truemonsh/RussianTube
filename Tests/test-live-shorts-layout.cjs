@@ -7,6 +7,8 @@ function fixture(layout = 'mobile-only') {
     const cowShorts = layout === 'cow-shorts';
     const shortFixture = layout.startsWith('shorts') || cowShorts;
     const mobileHost = layout === 'shorts-host', portalLayout = layout === 'shorts-portal';
+    const unrecognized = layout === 'shorts-orphan', framed = layout === 'shorts-frame';
+    let ambiguousMedia = false, foreignFrame = false;
     let duplicatePortal = false, foreignPortal = false, cssHidden = false;
     const ccUI = layout === 'shorts-cc' || layout === 'shorts-overflow';
     let ccEnabled = false, menuOpen = false, ccClicks = 0, overflowClicks = 0;
@@ -85,17 +87,41 @@ function fixture(layout = 'mobile-only') {
         appendChild(node) { overlay = node; node.parentNode = this; activeAppendCount++; }
     });
     const main = makePlayer(video, true);
+    const wrapper = {...main, tagName:'DIV', querySelector: () => null,
+        querySelectorAll: q => q === 'video' ? [video] : []};
+    const ownedRoot = {...main, tagName:'DIV',
+        querySelector: q => q.includes('ytp-caption') ? line : null};
+    const previewRoot = {...shortPlayers[1], tagName:'DIV',
+        querySelector: q => q.includes('ytp-caption') ? secondLine : null};
+    wrapper.parentElement = ownedRoot;
+    if (unrecognized || framed) {
+        video.paused = true;
+        video.parentElement = wrapper;
+        video.currentSrc = 'blob:clip-a';
+        second.parentElement = previewRoot;
+    }
+    const frame = {
+        get src() { return (foreignFrame ? 'https://other.invalid' : 'https://m.youtube.com') + '/embed/Gvhu1lX0UDw'; },
+        get contentDocument() {
+            if (foreignFrame) throw Error('Cross-origin content must not be accessed');
+            return {URL: this.src, querySelectorAll: q => q === 'video' ? [video] : []};
+        },
+        getClientRects: () => [1], getBoundingClientRect: () => rect(true)
+    };
     const desktop = layout === 'desktop' ? main : layout === 'duplicate-roots' ?
         makePlayer({...video}, false) : layout === 'hidden-desktop' ? makePlayer(stale, false) : null;
     const mobile = layout === 'desktop' ? null : main;
     const loc = {protocol: 'https:', hostname: 'm.youtube.com',
-        pathname: shortFixture ? '/shorts/Gvhu1lX0UDw' : '/watch', search: '?v=Gvhu1lX0UDw'};
+        pathname: shortFixture ? '/shorts/Gvhu1lX0UDw' : '/watch', search: '?v=Gvhu1lX0UDw',
+        origin:'https://m.youtube.com',href:'https://m.youtube.com/shorts/Gvhu1lX0UDw'};
     const doc = {
         get hidden() { return hidden; },
         querySelector: q => q === '#movie_player' ? (regularRootOverride || desktop) :
             q === 'ytm-player, #player-container-id, #player-container' ? (regularRootOverride || mobile) : null,
         querySelectorAll: q => (mobileHost || portalLayout) && q.startsWith('ytm-shorts-player') ? [host] :
-            !mobileHost && shortFixture && (cowShorts ? q.split(',').includes('ytd-reel-video-renderer-cow') :
+            framed && q === 'iframe[src]' ? [frame] :
+            unrecognized && q === 'video' ? [video,second] :
+            !mobileHost && !unrecognized && !framed && shortFixture && (cowShorts ? q.split(',').includes('ytd-reel-video-renderer-cow') :
             q.startsWith('ytd-reel-video-renderer')) ? shortCards : [],
         addEventListener: (e, f) => { events[e] = f; },
         createElement: () => ({style: {}, setAttribute(){},
@@ -133,6 +159,11 @@ function fixture(layout = 'mobile-only') {
             shortBActive = true;
         },
         hideCaptionCSS(value) { cssHidden = value; },
+        overlapPreloaded(value) {
+            ambiguousMedia = value;
+            second.getBoundingClientRect = () => rect(ambiguousMedia || shortBActive);
+        },
+        foreignFrame(value) { foreignFrame = value; },
         setCaption(value) { caption = value; },
         setHidden(value) { hidden = value; events.visibilitychange(); },
         advance(ms = 120) { now += ms; timers[0](); },
@@ -522,3 +553,50 @@ console.log('Mobile host outside reel cards, unique scoped portal, and explicitl
     assert.equal(f.api.shortStatus().source,'textTrack');
 }
 console.log('Viewport-painted AX-hidden Shorts, non-sensitive diagnostic statuses and known English track labels passed');
+
+{
+    const f = fixture('shorts-orphan');
+    f.api.setEnabled(true);
+    f.overlapPreloaded(true);
+    f.advance();
+    assert.equal(f.lastCue(), undefined, 'Two central videos with substantial overlap are ambiguous');
+    f.overlapPreloaded(false);
+    f.advance();
+    assert.equal(f.lastCue(), undefined, 'Fallback requires a second stable sample');
+    f.advance();
+    const before = f.lastCue();
+    assert.equal(before.text, 'Hello there', 'Use English sibling CC of the unique painted active video');
+    assert.equal(f.video.paused, true);
+    assert.equal(f.render(before), true);
+    assert.equal(f.box.style.position, 'fixed', 'Without a known positioned container anchor the overlay to the video rectangle');
+    f.loc.pathname = '/shorts/otherVideo1';
+    f.setCaption('Still playing the outgoing clip');
+    f.advance(240);
+    f.advance(240);
+    assert.equal(f.lastCue(), before);
+    assert.equal(f.render(before), false);
+    f.video.currentSrc = 'blob:clip-b';
+    f.setCaption('Really a new cue');
+    f.advance();
+    f.advance();
+    assert.equal(f.lastCue().text,'Really a new cue');
+    assert.notEqual(f.lastCue().epoch,before.epoch);
+}
+{
+    const f = fixture('shorts-frame');
+    f.api.setEnabled(true);
+    f.foreignFrame(true);
+    f.advance();
+    f.advance();
+    assert.equal(f.lastCue(),undefined);
+    f.foreignFrame(false);
+    f.advance();
+    f.advance();
+    const current = f.lastCue();
+    assert.equal(current?.text,'Hello there','Only the route-linked visible same-origin frame can provide English');
+    assert.equal(f.render(current),true);
+    f.loc.pathname = '/shorts/otherVideo1';
+    f.advance();
+    assert.equal(f.render(current),false);
+}
+console.log('Generic visible paused player, preloaded ambiguity, route swipes and strictly scoped frames passed');
