@@ -29,7 +29,8 @@
     const MAX_HELD_FRAMES = 8;
     const isShorts = () => location.pathname.startsWith('/shorts/');
     let job = null, enabled = false, scope = null, serial = 0, generation = 0;
-    let overlay = null, overlayUntil = 0, lastShown = 0, lastText = '', lastPaint = -Infinity;
+    let overlay = null, overlayUntil = 0, overlayMediaUntil = null;
+    let lastShown = 0, lastText = '', lastPaint = -Infinity;
     let previousSource = null, lastShortCard = null, fallbackSeen = null;
     const heldFrames = [];
     const pending = new Map();
@@ -58,6 +59,7 @@
         overlay?.remove();
         overlay = null;
         overlayUntil = 0;
+        overlayMediaUntil = null;
     };
     const reset = () => {
         if (scope) send({kind: 'reset', epoch: epoch()});
@@ -108,6 +110,12 @@
             .filter(line => painted(line) && withinVideo(line,video))).filter(lines => lines.length);
         return windows.length === 1 ? windows[0] : [];
     };
+    const shortMediaMotion = new WeakMap();
+    const mediaPriority = video => {
+        const sample = shortMediaMotion.get(video);
+        if (sample?.at && Date.now()-sample.at<750 && video.paused===false) return 1.20;
+        return video.paused===false && (video.readyState||0)>=2 ? 1.08 : 1;
+    };
     const feedVisibility = video => {
         if (!video.getBoundingClientRect) return 0;
         const r = video.getBoundingClientRect();
@@ -116,7 +124,7 @@
         const h = Math.max(0, Math.min(height,r.bottom) - Math.max(0,r.top));
         const w = Math.max(0, Math.min(width,r.right) - Math.max(0,r.left));
         if (h * w < Math.min(r.width,width) * Math.min(r.height,height) * 0.6) return 0;
-        return h * w * (video.paused === false ? 2 : 1);
+        return h * w * mediaPriority(video);
     };
     const centered = node => {
         if (!painted(node) || !node.getBoundingClientRect) return 0;
@@ -198,7 +206,14 @@
             const cards = [...document.querySelectorAll(shortsRoot)];
             const matches = cards.flatMap(makeShort).sort((a,b) =>
                 Number(!!b.explicit)-Number(!!a.explicit) || b.score-a.score);
-            if (matches.length) return matches.slice(0,1);
+            if (matches.length) {
+                if (matches[1] && !matches[0].explicit && matches[1].score>matches[0].score*.78) {
+                    const confirmed = matches.find(item => lastShortCard?.id===watchID() &&
+                        lastShortCard.video===item.video);
+                    return confirmed ? [confirmed] : [];
+                }
+                return matches.slice(0,1);
+            }
             // Some mobile layouts own the live video under ytm-shorts-player, outside the reel-card renderer.
             // Don't substitute an explicitly mismatched reel or search the document for nearby previews.
             for (const host of document.querySelectorAll(shortsFeedHost)) {
@@ -265,7 +280,10 @@
     };
     const sync = () => {
         const now = Date.now();
-        if (overlay && now >= overlayUntil && overlay.style.visibility !== 'hidden') {
+        const t = scope?.video?.currentTime;
+        const mediaClock = isShorts() && overlayMediaUntil !== null && Number.isFinite(t);
+        if (overlay && (mediaClock ? t >= overlayMediaUntil : now >= overlayUntil) &&
+            overlay.style.visibility !== 'hidden') {
             overlay.style.visibility = 'hidden';
             overlay.firstChild.textContent = '';
             updateMask();
@@ -291,7 +309,8 @@
             return; // Brief DOM/layout gaps are not a playback boundary.
         }
         const {player: {root, video, mobile, explicit, fallback, frame}, text, domLines, source} = chosen;
-        const media = isShorts() ? (video.currentSrc || '') : '';
+        const kind = isShorts() ? 'short' : 'watch';
+        const media = kind === 'short' ? (video.currentSrc || '') : '';
         if (isShorts()) {
             if (fallback && (fallbackSeen?.id !== id || fallbackSeen?.video !== video ||
                              fallbackSeen?.media !== media)) {
@@ -319,9 +338,9 @@
             lastShortCard = null;
             fallbackSeen = null;
         }
-        if (!scope || scope.id !== id || scope.video !== video || scope.media !== media) {
+        if (!scope || scope.kind !== kind || scope.id !== id || scope.video !== video || scope.media !== media) {
             reset();
-            scope = {id, root, video, media, domLines, fallback, frame};
+            scope = {id, kind, root, video, media, domLines, fallback, frame};
         } else {
             scope.root = root;
             scope.domLines = domLines;
@@ -332,7 +351,7 @@
         if (overlay && overlay.parentNode !== scope.root &&
             overlay.style.visibility !== 'hidden') scope.root.appendChild(overlay);
         if (overlay && overlay.style.visibility !== 'hidden') placeOverlay();
-        if (isShorts() && previousSource?.id !== id && previousSource?.text === text) return;
+        if (isShorts() && explicit !== id && previousSource?.id !== id && previousSource?.text === text) return;
         if (text) previousSource = {id, text};
         while (heldFrames.length && now - lastPaint >= MIN_REPLACE_MS) {
             const item = heldFrames.shift();
@@ -348,10 +367,16 @@
     };
     window.rtLocalRussian = {
         shortStatus() { return isShorts() ? {...shortStatus} : {stage:'not-short'}; },
+        shortLifecycleStatus() { return shortLifecycle.debug(); },
         restart() {
             if (!enabled) return false;
             reset();
-            if (isShorts()) { finish(job); job = null; shortStatusAt = -Infinity; }
+            if (isShorts()) {
+                finish(job);
+                job = null;
+                shortStatusAt = -Infinity;
+                shortLifecycle.manual();
+            }
             sync();
             if (isShorts()) tick();
             return true;
@@ -366,6 +391,7 @@
             reset();
             if (job) finish(job);
             job = null;
+            shortLifecycle.stateChanged();
         },
         render(sourceEpoch, seq, translated, alreadySynced = false) {
             if (!alreadySynced) sync();
@@ -404,6 +430,8 @@
             overlay.style.visibility = 'visible';
             updateMask(scope.domLines);
             overlayUntil = now + DISPLAY_MS;
+            overlayMediaUntil = isShorts() && Number.isFinite(scope.video.currentTime)
+                ? scope.video.currentTime + DISPLAY_MS / 1000 : null;
             lastPaint = now;
             return true;
         }
@@ -501,11 +529,211 @@
             }
         }
     }
+    // Route and media ownership remain in sync(); this layer only schedules that bounded work and
+    // owns subscriptions. It neither mutates History nor requests media/track bytes.
+    function makeShortSubtitleRecovery() {
+        const DOM = window.MutationObserver, IO = window.IntersectionObserver;
+        const supported = typeof DOM === 'function' && typeof window.setTimeout === 'function' &&
+                          typeof window.clearTimeout === 'function';
+        const mediaSelector = 'video,iframe[src]';
+        const captionSelector = '.ytp-caption-segment,.ytp-caption-window-container';
+        const uiSelector = rowsSelector + ', .ytp-settings-button, .ytp-overflow-button';
+        const readiness = ['loadedmetadata','loadeddata','canplay','play','playing','pause','timeupdate',
+            'seeking','seeked','emptied','durationchange','ratechange','ended'];
+        const delays = [180,480,1000,1600];
+        let observer = null, iframeObserver = null, intersection = null;
+        let observed = new Set(), media = null, tracks = new Set(), route = null;
+        let timeout = null, due = Infinity, retries = 0, lastRun = -Infinity, suspended = false;
+        let checkedFallback = null, lastClockWake = -Infinity;
+        const now = () => Date.now();
+        const active = () => supported && enabled && isShorts() && watchID() && !document.hidden && !suspended;
+        const onTrack = () => schedule(0);
+        const onTrackList = () => { bindTracks(); schedule(0); };
+        function bindTracks() {
+            const next = new Set(media?.textTracks || []);
+            for (const track of tracks) if (!next.has(track)) track.removeEventListener?.('cuechange',onTrack);
+            for (const track of next) if (!tracks.has(track)) track.addEventListener?.('cuechange',onTrack);
+            tracks = next;
+        }
+        const onActiveMedia = event => {
+            if (event.type === 'timeupdate' && media) {
+                const t = media.currentTime, old = shortMediaMotion.get(media);
+                if (Number.isFinite(t)) {
+                    const moved = old && t > old.t;
+                    shortMediaMotion.set(media,{t,at:moved ? now() : old?.at});
+                    if (old && t < old.t-.7 && scope?.video===media) {
+                        reset(); // Safari can loop a short without a fresh seek callback.
+                    } else {
+                        if ((!overlay && !heldFrames.length) || now()-lastClockWake<240) return;
+                        lastClockWake=now();
+                    }
+                }
+            }
+            if (event.type === 'emptied' || event.type === 'seeking') {
+                if (scope?.video === media) reset();
+                if (event.type === 'emptied') fallbackSeen = null;
+            }
+            schedule(0);
+        };
+        function bindMedia(next) {
+            if (next === media) return;
+            iframeObserver?.disconnect();
+            iframeObserver = null;
+            for (const type of readiness) media?.removeEventListener?.(type,onActiveMedia);
+            for (const type of ['addtrack','removetrack','change'])
+                media?.textTracks?.removeEventListener?.(type,onTrackList);
+            media = next;
+            for (const track of tracks) track.removeEventListener?.('cuechange',onTrack);
+            tracks.clear();
+            for (const type of readiness) media?.addEventListener?.(type,onActiveMedia);
+            for (const type of ['addtrack','removetrack','change'])
+                media?.textTracks?.addEventListener?.(type,onTrackList);
+            bindTracks();
+            const ctx = media?.ownerDocument;
+            if (ctx && ctx !== document && scope?.frame && ctx.documentElement) {
+                // scope.frame is admitted only by the same-origin, route-bound fallback.
+                iframeObserver = new DOM(onMutations);
+                iframeObserver.observe(ctx.documentElement,mutationOptions);
+            }
+        }
+        const capable = e => e?.matches?.(mediaSelector) || e?.matches?.(captionSelector) || e?.matches?.(uiSelector);
+        const relevant = node => {
+            if (node?.nodeType === 3) return !!node.parentElement?.closest?.(captionSelector);
+            return capable(node) || !!node?.querySelector?.(mediaSelector+','+captionSelector+','+uiSelector);
+        };
+        const mutationOptions = {subtree:true,childList:true,characterData:true,attributes:true,
+            attributeFilter:['src','hidden','aria-hidden','video-id','data-video-id','aria-expanded']};
+        function onMutations(list) {
+            const wanted = list.some(m => m.type==='characterData' ? relevant(m.target) :
+                m.type==='attributes' ? (capable(m.target) || m.target?.matches?.(shortsRoot+','+shortsFeedHost)) :
+                !!m.target?.closest?.(captionSelector) ||
+                    [...m.addedNodes,...m.removedNodes].some(relevant));
+            if (wanted || watchID() !== route) schedule(0);
+        }
+        const observeCandidates = entries => {
+            if (entries) { schedule(0); return; }
+            if (!intersection) return;
+            const next = new Set(document.querySelectorAll(mediaSelector));
+            for (const elem of observed) if (!next.has(elem)) intersection.unobserve(elem);
+            for (const elem of next) if (!observed.has(elem)) intersection.observe(elem);
+            observed = next;
+        };
+        const preSelectionMedia = event => {
+            if (event.target !== media && event.target?.matches?.(mediaSelector)) schedule(0);
+        };
+        function connect() {
+            if (observer || !document.documentElement) return;
+            observer = new DOM(onMutations);
+            observer.observe(document.documentElement,mutationOptions);
+            if (typeof IO === 'function') intersection = new IO(observeCandidates,{threshold:[0,.35,.60,.85,1]});
+            for (const type of readiness) document.addEventListener(type,preSelectionMedia,true);
+            document.addEventListener('load',preSelectionMedia,true); // visible same-origin frame navigation
+        }
+        function disconnect() {
+            observer?.disconnect();
+            observer = null;
+            intersection?.disconnect();
+            intersection = null;
+            observed.clear();
+            bindMedia(null);
+            for (const type of readiness) document.removeEventListener?.(type,preSelectionMedia,true);
+            document.removeEventListener?.('load',preSelectionMedia,true);
+            if (timeout !== null) window.clearTimeout(timeout);
+            timeout = null;
+            due = Infinity;
+        }
+        function schedule(delay) {
+            if (!active()) return;
+            const when = Math.max(now()+delay,lastRun+85);
+            if (timeout !== null && when >= due) return;
+            if (timeout !== null) window.clearTimeout(timeout);
+            due = when;
+            timeout = window.setTimeout(run,Math.max(0,when-now()));
+        }
+        function run() {
+            timeout = null;
+            due = Infinity;
+            if (!active()) { stateChanged(); return; }
+            lastRun = now();
+            if (route !== watchID()) {
+                route = watchID();
+                retries = 0;
+                checkedFallback = null;
+                if (scope?.id !== route) reset();
+            }
+            try {
+                connect();
+                observeCandidates();
+                sync();
+                bindMedia(scope?.video || null);
+                tick();
+            } catch (_) {
+                // App observer/subscription exceptions get the same bounded reattach, not
+                // an endless retry or an exception payload containing page text.
+                reset();
+                disconnect();
+                if (retries<delays.length) schedule(delays[retries++]);
+                return;
+            }
+            // The first missing-player probes are finite. A later real DOM/media event wakes us
+            // by itself. Existing caption UI has a separate 16s bounded job and no reload.
+            if (!scope && fallbackSeen?.id === route && checkedFallback !== fallbackSeen) {
+                checkedFallback = fallbackSeen;
+                schedule(150); // Exactly one confirmation for a genuinely observed, late fallback.
+            } else if (!scope && retries < delays.length) schedule(delays[retries++]);
+            else if (scope && job && !job.done && job.phase !== 'open' && now() <= job.until)
+                schedule(Math.max(100,job.next-now()));
+            else if (scope && job && !job.done && retries < delays.length && now() <= job.until)
+                schedule(delays[retries++]);
+        }
+        function stateChanged() {
+            if (active()) {
+                if (watchID()!==route) { route=watchID(); retries=0; checkedFallback=null; }
+                connect();
+                schedule(0);
+            } else {
+                if (route !== null && scope) reset();
+                disconnect();
+                route = null;
+                retries = 0;
+                checkedFallback = null;
+                if (document.hidden || suspended) {
+                    lastShortCard = null;
+                    fallbackSeen = null;
+                    previousSource = null;
+                }
+            }
+        }
+        function heartbeat() {
+            if (!supported) return;
+            if (!active()) { if (observer || route !== null) stateChanged(); return; }
+            // Cheap URL/liveness/expiry check only: no player inventory scans during speech pauses.
+            if (route!==watchID() || (media && media.isConnected===false)) schedule(0);
+            else if ((overlay && overlay.style.visibility!=='hidden') || heldFrames.length) schedule(0);
+        }
+        return {supported,stateChanged,heartbeat,manual() { retries=0; checkedFallback=null; schedule(0); },
+            pagehide() { suspended=true; stateChanged(); },
+            pageshow() { suspended=false; stateChanged(); },
+            debug() { return {watchers:observed.size,boundTracks:tracks.size,boundMedia:media?1:0,
+                recoveryAttempts:retries}; }};
+    }
+    const shortLifecycle = makeShortSubtitleRecovery();
     document.addEventListener('seeking', event => {
+        // Shorts binds this only to its active media, including an admitted nested frame.
+        if (shortLifecycle.supported && isShorts()) return;
         if (!scope || !event?.target || event.target === scope.video) reset();
     }, true);
-    document.addEventListener('visibilitychange', sync, true);
-    setInterval(sync, CUE_POLL_MS);
-    setInterval(tick, 300);
+    document.addEventListener('visibilitychange', () => {
+        if (shortLifecycle.supported && isShorts()) shortLifecycle.stateChanged();
+        else sync();
+    }, true);
+    for (const name of ['popstate','hashchange','resize','fullscreenchange','webkitfullscreenchange','yt-navigate-finish'])
+        (name.includes('fullscreen') || name.startsWith('yt-') ? document : window)
+            .addEventListener?.(name,shortLifecycle.stateChanged,true);
+    window.addEventListener?.('pagehide',shortLifecycle.pagehide);
+    window.addEventListener?.('pageshow',shortLifecycle.pageshow);
+    setInterval(() => { if (!shortLifecycle.supported || !isShorts()) sync(); }, CUE_POLL_MS);
+    setInterval(() => { if (!shortLifecycle.supported || !isShorts()) tick(); }, 300);
+    if (shortLifecycle.supported) setInterval(shortLifecycle.heartbeat,650);
     tick();
 })();
