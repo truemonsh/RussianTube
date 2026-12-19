@@ -14,7 +14,7 @@ struct TranslationLoopFixture {
     }
 
     @MainActor static func main() async throws {
-        let state = LocalCaptions()
+        let state = LocalCaptions(phraseDelay: 0)
         let task = Task {
             await state.run(prepare: {}, translate: { text in
                 switch text {
@@ -54,7 +54,7 @@ struct TranslationLoopFixture {
         try await wait("direct video switch did not resume translation") {
             state.rendered?.epoch == "direct-video"
         }
-        let recovery = LocalCaptions(watchdogDelay: 200_000_000, preparationDelay: 250_000_000)
+        let recovery = LocalCaptions(watchdogDelay: 200_000_000, preparationDelay: 250_000_000, phraseDelay: 0)
         var releaseOld: CheckedContinuation<String, Never>?
         let stalled = Task {
             await recovery.run(prepare: {}, translate: { _ in
@@ -93,7 +93,7 @@ struct TranslationLoopFixture {
         defer { next.cancel() }
         recovery.receive(epoch: "next", sequence: 1, text: "new video cue")
         try await wait("new video did not translate with a fresh engine") { recovery.rendered?.epoch == "next" }
-        let paused = LocalCaptions(watchdogDelay: 300_000_000, watchdogFreshness: 0.18)
+        let paused = LocalCaptions(watchdogDelay: 300_000_000, watchdogFreshness: 0.18, phraseDelay: 0)
         defer { paused.reset() }
         paused.receive(epoch: "before-pause", sequence: 1, text: "paused old cue")
         try await Task.sleep(nanoseconds: 420_000_000)
@@ -119,7 +119,7 @@ struct TranslationLoopFixture {
         guard paused.restartRevision == 2 else {
             throw FixtureFailure.deadline("new JS epoch failed to re-arm watchdog")
         }
-        let manual = LocalCaptions()
+        let manual = LocalCaptions(phraseDelay: 0)
         defer { manual.reset() }
         manual.receive(epoch: "old-manual-epoch", sequence: 1, text: "old cue")
         manual.restartManually()
@@ -134,6 +134,64 @@ struct TranslationLoopFixture {
         defer { rebuilt.cancel() }
         manual.receive(epoch: "new-manual-epoch", sequence: 1, text: "recaptured cue")
         try await wait("manually restarted session did not translate") { manual.rendered?.epoch == "new-manual-epoch" }
+        let phrases = LocalCaptions(phraseDelay: 150_000_000)
+        var requests: [String] = []
+        let phraseTask = Task {
+            await phrases.run(prepare: {}, translate: {
+                requests.append($0)
+                return "Связная фраза"
+            })
+        }
+        defer { phraseTask.cancel(); phrases.reset() }
+        phrases.receive(epoch: "rolling", sequence: 1, text: "When I started")
+        phrases.receive(epoch: "rolling", sequence: 2, text: "When I started training")
+        phrases.receive(epoch: "rolling", sequence: 3, text: "started training, I kept a journal")
+        phrases.receive(epoch: "rolling", sequence: 4, text: "kept a journal.")
+        try await wait("rolling cues were not assembled by the deadline") { phrases.rendered?.sequence == 4 }
+        guard requests == ["When I started training, I kept a journal."] else {
+            throw FixtureFailure.deadline("rolling captions repeated or lost words")
+        }
+        phrases.receive(epoch: "rolling", sequence: 5, text: "kept a journal. I recorded every workout.")
+        try await wait("cross-window continuation did not render") { phrases.rendered?.sequence == 5 }
+        guard requests.last == "I recorded every workout." else {
+            throw FixtureFailure.deadline("continuation repeated part of a shown phrase")
+        }
+        phrases.receive(epoch: "rolling", sequence: 6, text: "This stale fragment must never be shown.")
+        phrases.receive(epoch: "next-phrase-video", sequence: 7, text: "A new episode starts now.")
+        try await wait("new video lost first phrase") { phrases.rendered?.sequence == 7 }
+        guard requests.count == 3, requests.last == "A new episode starts now." else {
+            throw FixtureFailure.deadline("a buffered fragment survived its playback epoch")
+        }
+        phrases.receive(epoch: "next-phrase-video", sequence: 8, text: "Find your Goldilocks zone between 15 and 25.")
+        try await wait("person-specific idiom did not translate") { phrases.rendered?.sequence == 8 }
+        guard requests.last == "Find your optimal range between 15 and 25." else {
+            throw FixtureFailure.deadline("person-specific idiom normalization lost context or numbers")
+        }
+        phrases.receive(epoch: "next-phrase-video", sequence: 9, text: "Earth orbits in the Goldilocks zone.")
+        try await wait("scientific term did not translate") { phrases.rendered?.sequence == 9 }
+        guard requests.last == "Earth orbits in the Goldilocks zone." else {
+            throw FixtureFailure.deadline("normalization rewrote a scientific term")
+        }
+
+        // Clock moves independently of the actual sleep. The JS pending timestamp
+        // belongs to the source sample, not the moment Swift assembles a phrase.
+        var monotonicNow: TimeInterval = 100
+        let lagged = LocalCaptions(phraseDelay: 50_000_000, uptime: { monotonicNow })
+        let lagTask = Task {
+            await lagged.run(prepare: {}, translate: { _ in
+                monotonicNow = 104.1
+                return "Слишком поздний перевод"
+            })
+        }
+        defer { lagTask.cancel(); lagged.reset() }
+        lagged.receive(epoch: "late-phrase", sequence: 1, text: "Some caption at time one hundred.")
+        monotonicNow = 103.9
+        try await wait("buffering reset the source caption deadline") { lagged.stage == .late }
+        guard lagged.rendered == nil else {
+            throw FixtureFailure.deadline("expired phrase reached the overlay")
+        }
+
+        print("Rolling source windows became ordered phrases without repeated words")
         print("Manual restart clears and recaptures after a single request")
         print("Native loop recovered from a failed cue and a stalled request, ignored stale results, and translated consecutive videos")
     }

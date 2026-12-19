@@ -66,7 +66,7 @@ jobs:
           bash "$RUNNER_TEMP/russiantube-codemagic/1.sh"
           node Tests/test-live-shorts-layout.cjs
 
-      - name: Exercise blocked translation and new-video recovery
+      - name: Exercise caption continuity, late replies and restart recovery
         timeout-minutes: 5
         shell: bash
         run: |

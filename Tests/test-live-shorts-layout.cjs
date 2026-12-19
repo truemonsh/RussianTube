@@ -5,10 +5,16 @@ const source = fs.readFileSync('RussianTube/LocalRussianCaptions.js', 'utf8');
 function fixture(layout = 'mobile-only') {
     let caption = 'Hello there', overlay = null, now = 0, hidden = false, regularRootOverride;
     const cowShorts = layout === 'cow-shorts';
-    const shortFixture = layout === 'shorts' || cowShorts;
+    const shortFixture = layout.startsWith('shorts') || cowShorts;
+    const ccUI = layout === 'shorts-cc' || layout === 'shorts-overflow';
+    let ccEnabled = false, menuOpen = false, ccClicks = 0, overflowClicks = 0;
     let shortBActive = false, shortBCaption = 'A different voice', activeAppendCount = 0;
     const messages = [], timers = [], events = {};
-    const line = {get innerText() { return caption; }, getAttribute: () => null,
+    let sourceOpacity, sourcePriority;
+    const sourceStyle = {getPropertyValue: () => sourceOpacity, getPropertyPriority: () => sourcePriority,
+        setProperty: (_k,v,p) => { sourceOpacity=v; sourcePriority=p; },
+        removeProperty: () => { sourceOpacity=undefined; sourcePriority=undefined; }};
+    const line = {style: sourceStyle, get innerText() { return caption; }, getAttribute: () => null,
         closest: () => null, getClientRects: () => [1]};
     const video = {readyState: 1, closest: () => null, getClientRects: () => [1]};
     const stale = {...video, getClientRects: () => []};
@@ -23,9 +29,32 @@ function fixture(layout = 'mobile-only') {
         appendChild(node) { overlay = node; node.parentNode = this; activeAppendCount++; }
     });
     const shortPlayers = [makeShort(video, line), makeShort(second, secondLine)];
+    const menuToggle = {...line, get innerText() { return 'Субтитры'; },
+        getAttribute: a => a === 'aria-checked' ? String(ccEnabled) : null,
+        click() { ccEnabled = !ccEnabled; ccClicks++; menuOpen = false; }};
+    const direct = {...line, classList: {contains: c => c === 'ytp-subtitles-button'},
+        getAttribute: a => a === 'aria-pressed' ? String(ccEnabled) : null,
+        click() { ccEnabled = !ccEnabled; ccClicks++; }};
+    const overflow = {...line, getAttribute: a => a === 'aria-expanded' ? String(menuOpen) : null,
+        click() { menuOpen = !menuOpen; overflowClicks++; }};
+    if (ccUI) for (const [i, root] of shortPlayers.entries()) {
+        const original = root.querySelectorAll;
+        root.querySelectorAll = q => {
+            if (q === '.ytp-caption-segment' && !ccEnabled) return [];
+            if (q.includes('.ytp-menuitem')) return menuOpen ? [menuToggle] : [];
+            if (q === '.ytp-overflow-button') return layout === 'shorts-overflow' ? [overflow] : [];
+            if (q.includes('.ytp-subtitles-button')) return layout === 'shorts-cc' ? [direct] : [];
+            return original(q);
+        };
+        // Simulate multiple roots in one card; querySelector returns the unrelated warm-up player.
+        const card = {...root, contains: x => x === root,
+            querySelector: () => shortPlayers[1-i]};
+        (i ? second : video).closest = q => q.startsWith('#shorts-player') ? root : null;
+        root.card = card;
+    }
     const shortCards = cowShorts ? shortPlayers.map(root => ({...root,
         querySelector: q => q.includes('#shorts-player') ? root : null
-    })) : shortPlayers;
+    })) : shortPlayers.map(root => root.card || root);
     const makePlayer = (element, hasLines) => ({
         querySelector: q => q === 'video' ? element : null,
         classList: {contains: () => false},
@@ -59,6 +88,8 @@ function fixture(layout = 'mobile-only') {
         events, loc, video, api, messages,
         get text() { return overlay?.style.visibility === 'visible' ? overlay.firstChild.textContent : undefined; },
         get box() { return overlay; },
+        get sourceOpacity() { return sourceOpacity; },
+        setSourceOpacity(p) { sourceStyle.setProperty('opacity',p,''); },
         get appends() { return activeAppendCount; },
         replaceRegularRoot() { regularRootOverride = makePlayer(video, true); return regularRootOverride; },
         swipe({updateURL = true} = {}) {
@@ -69,6 +100,9 @@ function fixture(layout = 'mobile-only') {
         setCaption(value) { caption = value; },
         setHidden(value) { hidden = value; events.visibilitychange(); },
         advance(ms = 120) { now += ms; timers[0](); },
+        uiTick(ms = 300) { now += ms; timers[1](); timers[0](); },
+        get ccClicks() { return ccClicks; }, get overflowClicks() { return overflowClicks; },
+        disableNativeCC() { ccEnabled = false; },
         lastCue() { return messages.filter(x => x.kind === 'cue').at(-1); },
         render(cue, text = 'Русский текст') {
             return api.render(cue.epoch, Number(cue.sequence), text);
@@ -160,8 +194,8 @@ console.log('Local Russian captions: 4 layouts, rapid/mixed delays, epoch resets
     assert.equal(before.text, 'Hello there', 'Only the viewport-active Short provides its cue');
     assert.equal(f.render(before), true);
     assert.equal(f.box.style.top, 'auto');
-    assert.equal(f.box.style.height, '2.48em');
-    assert.equal(f.box.firstChild.style.webkitLineClamp, '2');
+    assert.equal(f.box.style.minHeight, '2.48em');
+    assert.equal(f.box.firstChild.style.webkitLineClamp, undefined, 'Long sentences are not clipped');
     f.setCaption('English progressive cue');
     f.advance(120);
     const pending = f.lastCue();
@@ -315,3 +349,68 @@ console.log('Rapid speech + slow response: 5 age boundaries and delayed swipe pa
     assert.equal(f.video.currentTime, 87.5);
 }
 console.log('Manual restart recaptures current cue without unpausing or seeking');
+
+for (const layout of ['shorts-cc','shorts-overflow']) {
+    const f = fixture(layout);
+    f.api.setEnabled(true);
+    f.advance();
+    assert.equal(f.lastCue(), undefined, 'CC starts off, without any English source cues');
+    for (let i=0; i<5; i++) f.uiTick();
+    assert.equal(f.ccClicks, 1, 'Use the explicit CC switch in the active reel, once');
+    assert.equal(f.overflowClicks, Number(layout === 'shorts-overflow'));
+    const first = f.lastCue();
+    assert.equal(first?.text, 'Hello there');
+    assert.equal(f.render(first), true);
+    f.disableNativeCC();
+    f.api.restart();
+    for (let i=0; i<5; i++) f.uiTick();
+    assert.equal(f.ccClicks, 2, 'Manual restart retries CC for Shorts instead of resetting only the translator');
+    assert.notEqual(f.lastCue()?.epoch, first.epoch);
+    assert.equal(f.render(first), false);
+    assert.equal(f.render(f.lastCue()), true);
+    f.api.restart();
+    for (let i=0; i<5; i++) f.uiTick();
+    assert.equal(f.ccClicks, 2, 'Restart never flips already enabled CC off');
+}
+
+{
+    const f = fixture();
+    f.api.setEnabled(true);
+    f.advance();
+    assert.equal(f.render(f.lastCue(), 'Первая реплика'), true);
+    f.setCaption('Second utterance');
+    f.advance();
+    assert.equal(f.render(f.lastCue(), 'Вторая реплика'), 'held');
+    f.setCaption('Third utterance');
+    f.advance();
+    assert.equal(f.render(f.lastCue(), 'Третья реплика'), 'held');
+    f.advance(360);
+    assert.equal(f.text, 'Вторая реплика');
+    f.advance(600);
+    assert.equal(f.text, 'Третья реплика', 'Previously queued sentence must not be overwritten');
+}
+console.log('Shorts: active video root, direct/overflow captions switches, restart and FIFO passed');
+
+{
+    const f = fixture();
+    f.setSourceOpacity('.8');
+    f.api.setEnabled(true);
+    f.advance();
+    assert.equal(f.sourceOpacity, '.8', 'English stays visible before any translation');
+    assert.equal(f.render(f.lastCue()), true);
+    assert.equal(f.sourceOpacity, '0', 'Only a valid visible Russian overlay suppresses rendered English');
+    f.setCaption('More English');
+    f.advance();
+    assert.equal(f.lastCue().text, 'More English', 'Opacity leaves caption capture intact');
+    f.advance(3401);
+    assert.equal(f.sourceOpacity, '.8', 'Expiration restores original inline opacity');
+    f.setCaption('Fresh captions');
+    f.advance();
+    assert.equal(f.render(f.lastCue()), true);
+    f.api.restart();
+    assert.equal(f.sourceOpacity, '.8', 'Restart restores English until it has another translation');
+    assert.equal(f.render(f.lastCue()), true);
+    f.api.setEnabled(false);
+    assert.equal(f.sourceOpacity, '.8', 'Disabling translation always restores English');
+}
+console.log('Translated overlay masks English DOM only while visible, with reversible styles');

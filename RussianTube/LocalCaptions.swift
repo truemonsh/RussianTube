@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import Translation
 
@@ -40,9 +41,14 @@ final class LocalCaptions: ObservableObject {
     private let watchdogDelay: UInt64
     private let preparationDelay: UInt64
     private let watchdogFreshness: TimeInterval
+    private let phraseDelay: UInt64
+    private let uptime: () -> TimeInterval
 
     init(watchdogDelay: UInt64 = 10_000_000_000, preparationDelay: UInt64 = 30_000_000_000,
-         watchdogFreshness: TimeInterval = 5) {
+         watchdogFreshness: TimeInterval = 5, phraseDelay: UInt64 = 650_000_000,
+         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.uptime = uptime
+        self.phraseDelay = phraseDelay
         self.watchdogDelay = watchdogDelay
         self.preparationDelay = preparationDelay
         self.watchdogFreshness = watchdogFreshness
@@ -54,6 +60,10 @@ final class LocalCaptions: ObservableObject {
     private var latest: Cue?
     private var sink: AsyncStream<Cue>.Continuation?
     private var streamID: UUID?
+    private var phraseDeadline: Task<Void, Never>?
+    private var phrase: Cue?
+    private var previousSnapshot: [String] = []
+    private var previousSnapshotAt = -Double.infinity
 
     func receive(epoch sourceEpoch: String, sequence: Int, text: String) {
         guard !sourceEpoch.isEmpty, sourceEpoch.count < 90, sequence > 0,
@@ -65,11 +75,99 @@ final class LocalCaptions: ObservableObject {
         guard sequence > highestReceived else { return }
         highestReceived = sequence
         let frame = Frame(epoch: sourceEpoch, sequence: sequence, text: text)
-        let cue = Cue(frame: frame, receivedAt: ProcessInfo.processInfo.systemUptime)
-        latest = cue
         if stage == .waiting { stage = enginePhase == .preparing ? .preparing : .captured }
+        let cue = Cue(frame: frame, receivedAt: uptime())
+        if phraseDelay == 0 { emit(cue); return }
+        assemble(cue)
+    }
+
+    private func emit(_ cue: Cue) {
+        latest = cue
         sink?.yield(cue)
         watchForStall()
+    }
+
+    private static func cueWords(_ text: String) -> [String] {
+        text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    }
+
+    private static func matchKey(_ word: String) -> String {
+        let key = word.trimmingCharacters(in: .punctuationCharacters).lowercased()
+        return key.isEmpty ? word : key
+    }
+
+    private func assemble(_ cue: Cue) {
+        let frame = cue.frame
+        let now = cue.receivedAt
+        let words = Self.cueWords(frame.text)
+        guard !words.isEmpty else { return }
+        var overlap = 0
+        if now - previousSnapshotAt < 1.8 {
+            let old = previousSnapshot.map(Self.matchKey)
+            let new = words.map(Self.matchKey)
+            let limit = min(old.count, new.count)
+            if limit > 0 {
+                for n in stride(from: limit, through: 1, by: -1) {
+                    if n == 1 && (phrase == nil || old.count > 1 && new.count > 1 && new[0].count < 4) {
+                        continue // An ordinary common word is not good evidence of a repeated window.
+                    }
+                    if old.suffix(n).elementsEqual(new.prefix(n)) { overlap = n; break }
+                }
+            }
+        }
+        let additions = words.dropFirst(overlap).joined(separator: " ")
+        previousSnapshot = words
+        previousSnapshotAt = now
+
+        if let waiting = phrase {
+            var combined = waiting.frame.text
+            if overlap > 0, let last = Self.cueWords(combined).last,
+               Self.matchKey(last) == Self.matchKey(words[overlap - 1]),
+               let mark = words[overlap - 1].last, ".?!,;:".contains(mark),
+               let priorMark = combined.last, !".?!,;:".contains(priorMark) {
+                combined.append(mark)
+            }
+            if !additions.isEmpty {
+                if combined.count + additions.count + 1 <= 170 {
+                    combined += " " + additions
+                } else {
+                    flushPhrase()
+                    queuePhrase(Cue(frame: Frame(epoch: frame.epoch, sequence: frame.sequence, text: additions), receivedAt: now))
+                    return
+                }
+            }
+            // Anchor the complete phrase to the last source snapshot accepted by the overlay.
+            phrase = Cue(frame: Frame(epoch: frame.epoch, sequence: frame.sequence, text: combined), receivedAt: now)
+        } else if !additions.isEmpty {
+            queuePhrase(Cue(frame: Frame(epoch: frame.epoch, sequence: frame.sequence, text: additions), receivedAt: now))
+        }
+    }
+
+    private func queuePhrase(_ cue: Cue) {
+        phrase = cue
+        let delay = phraseDelay
+        let sourceEpoch = cue.frame.epoch
+        // This is a fixed window, never a debounce. Continuous speech cannot postpone it forever.
+        phraseDeadline = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            guard let self, self.epoch == sourceEpoch else { return }
+            self.flushPhrase()
+        }
+    }
+
+    private func flushPhrase() {
+        phraseDeadline?.cancel()
+        phraseDeadline = nil
+        guard let cue = phrase else { return }
+        phrase = nil
+        emit(cue)
+    }
+
+    private static func translationInput(_ text: String) -> String {
+        // A person's metaphorical "Goldilocks zone" is the range that suits them.
+        // Leave standalone terms/names and scientific usages intact.
+        text.replacingOccurrences(of: #"\b(your|my|his|her|their|our)\s+Goldilocks\s+zone\b"#,
+                                  with: "$1 optimal range", options: [.regularExpression, .caseInsensitive])
     }
 
     private func watchForStall() {
@@ -80,7 +178,7 @@ final class LocalCaptions: ObservableObject {
             guard let self, self.epoch == playback else { return }
             self.watchdog = nil
             guard !self.failed, let latest = self.latest,
-                  ProcessInfo.processInfo.systemUptime - latest.receivedAt <= self.watchdogFreshness,
+                  self.uptime() - latest.receivedAt <= self.watchdogFreshness,
                   latest.frame.sequence > self.highestPublished else { return }
             if self.restartSpent {
                 self.stage = .stalled
@@ -125,7 +223,7 @@ final class LocalCaptions: ObservableObject {
     @MainActor func run(prepare: () async throws -> Void,
                         translate: (String) async throws -> String) async {
         let id = UUID()
-        let stream = AsyncStream<Cue>(bufferingPolicy: .bufferingNewest(1)) { continuation in
+        let stream = AsyncStream<Cue>(bufferingPolicy: .bufferingNewest(4)) { continuation in
             sink?.finish()
             streamID = id
             sink = continuation
@@ -155,15 +253,16 @@ final class LocalCaptions: ObservableObject {
                 let frame = cue.frame
                 let maxAge: TimeInterval = 4
                 guard epoch == frame.epoch, frame.sequence > highestPublished,
-                      ProcessInfo.processInfo.systemUptime - cue.receivedAt <= maxAge else { continue }
+                      uptime() - cue.receivedAt <= maxAge else { continue }
+                let input = Self.translationInput(frame.text)
                 let result: String
-                if let cached = cache[frame.text] {
+                if let cached = cache[input] {
                     result = cached
                 } else {
                     do {
                         enginePhase = .translating
                         if stage != .displayed && stage != .translated { stage = .translating }
-                        result = try await translate(frame.text)
+                        result = try await translate(input)
                     } catch {
                         guard !Task.isCancelled, streamID == id else { return }
                         enginePhase = .ready
@@ -171,12 +270,12 @@ final class LocalCaptions: ObservableObject {
                         continue
                     }
                     if cache.count >= 100 { cache.removeAll(keepingCapacity: true) }
-                    cache[frame.text] = result
+                    cache[input] = result
                 }
                 guard !Task.isCancelled, streamID == id else { return }
                 enginePhase = .ready
                 guard epoch == frame.epoch, frame.sequence > highestPublished else { continue }
-                guard ProcessInfo.processInfo.systemUptime - cue.receivedAt <= maxAge else {
+                guard uptime() - cue.receivedAt <= maxAge else {
                     if stage != .displayed { stage = .late }
                     continue
                 }
@@ -195,6 +294,11 @@ final class LocalCaptions: ObservableObject {
     private func clearPlayback() {
         watchdog?.cancel()
         watchdog = nil
+        phraseDeadline?.cancel()
+        phraseDeadline = nil
+        phrase = nil
+        previousSnapshot = []
+        previousSnapshotAt = -Double.infinity
         epoch = nil
         highestReceived = 0
         highestPublished = 0

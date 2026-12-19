@@ -13,25 +13,48 @@
         getComputedStyle(e).visibility !== 'hidden';
     const visible = e => painted(e) && !e.closest('[aria-hidden="true"]');
     const russian = s => /^(?:Russian|Русский(?: язык)?|Rosyjski)(?:\s*\([^)]*\))?$/i.test(s);
-    const captionMenu = s => /^(?:Subtitles\/CC|Subtitles|Captions|Субтитры|Napisy)(?:\s|$|\()/i.test(s);
+    const captionMenu = s => /^(?:Subtitles\/CC|Subtitles|(?:Closed )?Captions|Субтитры|Napisy)(?:\s|$|\()/i.test(s);
     const mobileSetting = s => /^(?:Settings|Настройки|Ustawienia)$/i.test(s);
     const buttonSelector = 'button,[role="button"]';
+    const shortsCCSelector = '.ytp-subtitles-button,button[aria-pressed][aria-label],[role="button"][aria-pressed][aria-label]';
+    const shortsOverflowSelector = '.ytp-overflow-button';
+    const isToggleOff = e => (e?.getAttribute('aria-pressed') ?? e?.getAttribute('aria-checked')) === 'false';
+    const isToggleOn = e => (e?.getAttribute('aria-pressed') ?? e?.getAttribute('aria-checked')) === 'true';
     const rowsSelector = '.ytp-menuitem,[role="menuitem"],[role="menuitemradio"],' +
         'ytm-menu-popup-renderer button,ytm-menu-item button,ytm-menu-item[role="button"]';
     const MAX_LAG_MS = 4000;
     const CUE_POLL_MS = 120;
     const DISPLAY_MS = 3400;
     const MIN_REPLACE_MS = 600;
+    const MAX_HELD_FRAMES = 8;
     const isShorts = () => location.pathname.startsWith('/shorts/');
     let job = null, enabled = false, scope = null, serial = 0, generation = 0;
     let overlay = null, overlayUntil = 0, lastShown = 0, lastText = '', lastPaint = -Infinity;
-    let previousSource = null, lastShortCard = null, heldFrame = null;
+    let previousSource = null, lastShortCard = null;
+    const heldFrames = [];
     const pending = new Map();
+    const masked = new Map();
     let lastSentAt = -Infinity;
     const page = String(Date.now()) + '-' + Math.random().toString(36).slice(2);
     const epoch = () => page + ':' + generation;
     const send = payload => window.webkit?.messageHandlers?.localRussianCue?.postMessage(payload);
+    const updateMask = (lines = []) => {
+        const wanted = new Set(lines.map(line => line.closest('.caption-window') || line));
+        for (const [node, {value, priority}] of masked) {
+            if (wanted.has(node)) continue;
+            if (value) node.style.setProperty('opacity', value, priority);
+            else node.style.removeProperty('opacity');
+            masked.delete(node);
+        }
+        for (const node of wanted) {
+            if (!node.style?.setProperty || masked.has(node)) continue;
+            masked.set(node, {value: node.style.getPropertyValue('opacity'),
+                priority: node.style.getPropertyPriority('opacity')});
+            node.style.setProperty('opacity', '0', 'important');
+        }
+    };
     const clear = () => {
+        updateMask();
         overlay?.remove();
         overlay = null;
         overlayUntil = 0;
@@ -40,7 +63,7 @@
         if (scope) send({kind: 'reset', epoch: epoch()});
         scope = null;
         lastPaint = -Infinity;
-        heldFrame = null;
+        heldFrames.length = 0;
         generation++;
         pending.clear();
         lastSentAt = -Infinity;
@@ -48,6 +71,7 @@
         clear();
     };
     const shortsRoot = 'ytd-reel-video-renderer,ytd-reel-video-renderer-cow,ytm-reel-video-renderer,ytm-shorts-player-renderer,ytm-shorts-video-renderer';
+    const shortsPlayerRoot = '#shorts-player,#movie_player,.html5-video-player,ytm-player';
     const feedVisibility = video => {
         if (!video.getBoundingClientRect) return 0;
         const r = video.getBoundingClientRect();
@@ -62,9 +86,12 @@
         if (isShorts()) {
             return [...document.querySelectorAll(shortsRoot)].flatMap(card => {
                 if (!visible(card)) return [];
-                const root = card.querySelector('#shorts-player,#movie_player,.html5-video-player,ytm-player') || card;
-                const video = [...root.querySelectorAll('video')].filter(visible)
+                const video = [...card.querySelectorAll('video')].filter(visible)
                     .sort((a,b) => feedVisibility(b) - feedVisibility(a))[0];
+                // A reel may contain multiple players. Resolve the root from the chosen video, not selector order.
+                const selectedRoot = video?.closest(shortsPlayerRoot);
+                const root = selectedRoot && card.contains(selectedRoot) ? selectedRoot :
+                    (card.querySelector(shortsPlayerRoot) || card);
                 const score = video ? feedVisibility(video) : 0;
                 const explicit = card.getAttribute('video-id') || card.getAttribute('data-video-id');
                 return score > 0 && (!explicit || explicit === watchID())
@@ -92,13 +119,15 @@
         const visibleText = domText ||
             [...(renderedTrack?.activeCues || [])].map(cue => (cue.text || '').replace(/<[^>]*>/g, '')).join(' ');
         const text = normalize(visibleText);
-        return /[a-z]{2}/i.test(text) && !/[а-яё]/i.test(text) && text.length <= 420 ? text : '';
+        const eligible = /[a-z]{2}/i.test(text) && !/[а-яё]/i.test(text) && text.length <= 420;
+        return eligible ? {text, domLines: domText ? lines : []} : {text: '', domLines: []};
     };
     const sync = () => {
         const now = Date.now();
         if (overlay && now >= overlayUntil && overlay.style.visibility !== 'hidden') {
             overlay.style.visibility = 'hidden';
             overlay.firstChild.textContent = '';
+            updateMask();
         }
         for (const [seq, item] of pending) {
             if (now - item.at > MAX_LAG_MS) pending.delete(seq);
@@ -106,15 +135,16 @@
         const id = watchID();
         if (!enabled || !id || document.hidden) { if (scope) reset(); return; }
         const candidates = players().filter(({root, video}) => !video.seeking && !video.ended && !adPlaying(root));
-        const matched = candidates.map(player => ({player, text: capture(player)}));
+        const matched = candidates.map(player => ({player, ...capture(player)}));
         // Prefer the root that actually contains the visible source captions.
         const chosen = matched.find(x => x.text) ||
             matched.find(x => x.player.root === scope?.root) || matched[0];
         if (!chosen) {
             if (scope && (scope.id !== id || scope.video.seeking || scope.video.ended || adPlaying(scope.root))) reset();
+            updateMask();
             return; // Brief DOM/layout gaps are not a playback boundary.
         }
-        const {player: {root, video, mobile}, text} = chosen;
+        const {player: {root, video, mobile}, text, domLines} = chosen;
         if (isShorts()) {
             if (lastShortCard?.id === id && lastShortCard.card !== mobile) {
                 if (scope) reset();
@@ -127,18 +157,19 @@
         const media = isShorts() ? (video.currentSrc || '') : '';
         if (!scope || scope.id !== id || scope.video !== video || scope.media !== media) {
             reset();
-            scope = {id, root, video, media};
+            scope = {id, root, video, media, domLines};
         } else {
             scope.root = root;
+            scope.domLines = domLines;
         }
+        updateMask(overlay && overlay.style.visibility === 'visible' ? domLines : []);
         if (overlay && overlay.parentNode !== scope.root &&
             overlay.style.visibility !== 'hidden') scope.root.appendChild(overlay);
         if (isShorts() && previousSource?.id !== id && previousSource?.text === text) return;
         if (text) previousSource = {id, text};
-        if (heldFrame && now - lastPaint >= MIN_REPLACE_MS) {
-            const item = heldFrame;
-            heldFrame = null;
-            window.rtLocalRussian.render(item.sourceEpoch, item.seq, item.translated, true);
+        while (heldFrames.length && now - lastPaint >= MIN_REPLACE_MS) {
+            const item = heldFrames.shift();
+            if (window.rtLocalRussian.render(item.sourceEpoch, item.seq, item.translated, true) === true) break;
         }
         // sync can also be called by render; keep sample count bounded by time.
         if (!text || text === lastText || now - lastSentAt < CUE_POLL_MS) return;
@@ -152,7 +183,9 @@
         restart() {
             if (!enabled) return false;
             reset();
+            if (isShorts()) { finish(job); job = null; }
             sync();
+            if (isShorts()) tick();
             return true;
         },
         setEnabled(value) {
@@ -172,7 +205,11 @@
                 !/[а-яё]/i.test(translated) || translated.length > 850) return false;
             const now = Date.now();
             if (overlay && overlay.style.visibility !== 'hidden' && now - lastPaint < MIN_REPLACE_MS) {
-                if (!heldFrame || seq > heldFrame.seq) heldFrame = {sourceEpoch, seq, translated};
+                if (!heldFrames.some(item => item.seq === seq)) {
+                    heldFrames.push({sourceEpoch, seq, translated});
+                    heldFrames.sort((a,b) => a.seq - b.seq);
+                    if (heldFrames.length > MAX_HELD_FRAMES) heldFrames.shift();
+                }
                 return 'held';
             }
             lastShown = seq;
@@ -186,15 +223,15 @@
                     top:'auto', pointerEvents:'none', zIndex:'70', textAlign:'left',
                     color:'white', boxSizing:'border-box', overflow:'hidden',
                     background:'rgba(0,0,0,.85)', borderRadius:'6px', padding:'0 .35em',
-                    font:'600 clamp(14px, 3.8vw, 28px)/1.24 system-ui', height:'2.48em'});
+                    font:'600 clamp(14px, 3.8vw, 28px)/1.24 system-ui', minHeight:'2.48em'});
                 const lines = document.createElement('span');
-                Object.assign(lines.style, {display:'-webkit-box', webkitBoxOrient:'vertical',
-                    webkitLineClamp:'2', overflow:'hidden', overflowWrap:'anywhere'});
+                Object.assign(lines.style, {display:'block', overflowWrap:'anywhere'});
                 overlay.appendChild(lines);
                 scope.root.appendChild(overlay);
             }
             overlay.firstChild.textContent = normalize(translated);
             overlay.style.visibility = 'visible';
+            updateMask(scope.domLines);
             overlayUntil = now + DISPLAY_MS;
             lastPaint = now;
             return true;
@@ -209,7 +246,9 @@
     }
     function onManual(e) {
         if (!e.isTrusted || !job || !e.target?.closest) return;
-        if (e.target.closest(rowsSelector + ', .ytp-settings-button, .ytp-subtitles-button') ||
+        const cc = isShorts() && e.target.closest(shortsCCSelector);
+        if ((cc && captionMenu(label(cc))) ||
+            e.target.closest(rowsSelector + ', .ytp-settings-button, .ytp-subtitles-button, ' + shortsOverflowSelector) ||
             mobileSetting(normalize(e.target.closest(buttonSelector)?.getAttribute('aria-label')))) {
             job.user = true;
             finish(job);
@@ -244,8 +283,21 @@
             node.click();
         };
         if (j.phase === 'open') {
+            if (isShorts() && capture(active).text) { finish(j); return; }
             if (rows.length) { j.user = true; finish(j); return; }
+            if (isShorts()) {
+                const direct = [...new Set([root,mobile])].flatMap(node =>
+                    [...node.querySelectorAll(shortsCCSelector)]).find(e => visible(e) &&
+                    (e.classList.contains('ytp-subtitles-button') || captionMenu(label(e))));
+                if (isToggleOn(direct)) { finish(j); return; }
+                if (isToggleOff(direct) && !direct.disabled && direct.getAttribute('aria-disabled') !== 'true') {
+                    click(direct, 'selected');
+                    finish(j);
+                    return;
+                }
+            }
             const settings = [...root.querySelectorAll('.ytp-settings-button')].find(visible) ||
+                (isShorts() ? [...root.querySelectorAll(shortsOverflowSelector)].find(visible) : null) ||
                 [...(mobile?.querySelectorAll(buttonSelector) || [])]
                     .find(e => visible(e) && mobileSetting(normalize(e.getAttribute('aria-label') || e.title)));
             if (!settings || settings.disabled || settings.getAttribute('aria-disabled') === 'true') return;
@@ -258,7 +310,11 @@
         }
         if (j.phase === 'captionMenu') {
             const row = rows.find(e => captionMenu(label(e)));
-            if (row) click(row, 'tracks');
+            if (row) {
+                if (isShorts() && isToggleOn(row)) { finish(j); return; }
+                if (isShorts() && isToggleOff(row)) { j.dismiss = false; click(row, 'selected'); finish(j); return; }
+                click(row, 'tracks');
+            }
             return;
         }
         if (j.phase === 'tracks') {
