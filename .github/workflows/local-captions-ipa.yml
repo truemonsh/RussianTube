@@ -1,4 +1,4 @@
-name: RussianTube Shorts capture diagnostics QA
+name: RussianTube Shorts diagnostics and deterministic restart QA
 
 on:
   push:
