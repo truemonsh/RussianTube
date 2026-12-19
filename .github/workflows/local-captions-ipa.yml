@@ -1,4 +1,4 @@
-name: RussianTube local captions QA
+name: RussianTube mobile Shorts QA
 
 on:
   push:
