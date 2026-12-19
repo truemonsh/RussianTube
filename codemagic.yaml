@@ -295,15 +295,39 @@ workflows:
                   var desktopMode = false
                   var lastFrameKey: String?
                   var appliedManualRestart = 0
+                  var manualRestartInFlight: UUID?
 
                   func sync(_ view: WKWebView, force: Bool = false) {
-                      if force { lastFrameKey = nil }
+                      if force { lastFrameKey = nil; manualRestartInFlight = nil }
                       let value = enabled ? "true" : "false"
                       let manual = local?.manualRestartRevision ?? 0
-                      let restart = enabled && manual != appliedManualRestart
-                      if restart { appliedManualRestart = manual; lastFrameKey = nil }
-                      view.evaluateJavaScript("window.rtLocalRussian?.setEnabled(\(value));" +
-                          (restart ? "window.rtLocalRussian?.restart();" : ""))
+                      if !enabled {
+                          appliedManualRestart = manual
+                          manualRestartInFlight = nil
+                      }
+                      if enabled, manual != appliedManualRestart {
+                          guard manualRestartInFlight == nil else { return }
+                          let request = UUID()
+                          manualRestartInFlight = request
+                          view.evaluateJavaScript("""
+                              (() => {
+                                  const captions = window.rtLocalRussian;
+                                  if (!captions) return false;
+                                  captions.setEnabled(true);
+                                  return captions.restart();
+                              })()
+                              """) { [weak self, weak view] result, error in
+                                  guard let self, self.manualRestartInFlight == request else { return }
+                                  self.manualRestartInFlight = nil
+                                  if error == nil, (result as? Bool) == true {
+                                      self.appliedManualRestart = manual
+                                      self.lastFrameKey = nil
+                                      if let view { self.sync(view) }
+                                  }
+                              }
+                          return
+                      }
+                      view.evaluateJavaScript("window.rtLocalRussian?.setEnabled(\(value))")
                       guard enabled, let translation = local?.rendered else { return }
                       let key = translation.epoch + ":" + String(translation.sequence)
                       guard lastFrameKey != key else { return }

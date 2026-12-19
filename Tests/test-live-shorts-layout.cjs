@@ -303,7 +303,7 @@ console.log('Rapid speech + slow response: 5 age boundaries and delayed swipe pa
     f.advance();
     const first = f.lastCue();
     assert.equal(f.render(first), true);
-    f.api.restart();
+    assert.equal(f.api.restart(), true);
     assert.equal(f.text, undefined);
     f.advance();
     const current = f.lastCue();

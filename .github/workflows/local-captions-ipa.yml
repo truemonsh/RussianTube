@@ -27,7 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git hash-object --no-filters codemagic.yaml)" = b053a07fb999a935c69eef8155f5869c9aae8828
+          test "$(git hash-object --no-filters codemagic.yaml)" = 838280764a680010f146781c5924fb0356f5bbd1
           test -f RussianTube/LocalCaptions.swift
           test -f RussianTube/LocalRussianCaptions.js
           git rev-parse HEAD

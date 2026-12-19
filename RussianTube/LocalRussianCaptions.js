@@ -150,9 +150,10 @@
     };
     window.rtLocalRussian = {
         restart() {
-            if (!enabled) return;
+            if (!enabled) return false;
             reset();
             sync();
+            return true;
         },
         setEnabled(value) {
             if (enabled === value) return;
