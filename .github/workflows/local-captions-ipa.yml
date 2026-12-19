@@ -1,4 +1,4 @@
-name: RussianTube Shorts diagnostics and deterministic restart QA
+name: RussianTube Shorts independent simulator precondition QA
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git hash-object --no-filters codemagic.yaml)" = 5fe8daadd17419fca14ce5bd0239e6ae903e94e4
+          test "$(git hash-object --no-filters codemagic.yaml)" = fbbd5be3407967fbfb5b6976854386fe653125f3
           test -f RussianTube/LocalCaptions.swift
           test -f RussianTube/LocalRussianCaptions.js
           git rev-parse HEAD
