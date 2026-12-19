@@ -1,9 +1,9 @@
-name: RussianTube Shorts fallback ownership QA
+name: RussianTube translation quality QA
 
 on:
   push:
     branches:
-      - dot/russiantube-caption-release-gate
+      - dot/russiantube-translation-quality-qa
     paths:
       - .github/workflows/local-captions-ipa.yml
 
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: russiantube-caption-release-gate
+  group: russiantube-translation-quality-qa
   cancel-in-progress: false
 
 jobs:

@@ -35,6 +35,46 @@ struct TranslationLoopFixture {
     }
 
     @MainActor static func main() async throws {
+        var assembler = SubtitleSentenceAssembler()
+        var pending: String?
+        let source = ["Testosterone", "Testosterone is", "Testosterone is not",
+                      "Testosterone is not the only", "Testosterone is not the only hormone."]
+        for (index, snapshot) in source.enumerated() {
+            pending = assembler.process(snapshot, at: Double(index) * 0.1, pending: pending)?.phrase
+        }
+        guard pending == source.last, assembler.hasSentenceEnd(pending ?? ""),
+              !assembler.hasSentenceEnd("Ask Dr.") else {
+            throw FixtureFailure.deadline("sentence/timing boundaries lost the spoken negation")
+        }
+        assembler = SubtitleSentenceAssembler()
+        let revisionStart = assembler.process("I went to the gym", at: 0, pending: nil)?.phrase
+        let revisionEnd = assembler.process("I went to the store yesterday.", at: 0.2, pending: revisionStart)?.phrase
+        guard revisionEnd == "I went to the store yesterday." else {
+            throw FixtureFailure.deadline("revised ASR tail left obsolete tokens in the phrase")
+        }
+        assembler = SubtitleSentenceAssembler()
+        let first = assembler.process("It was very", at: 0, pending: nil)?.phrase
+        guard assembler.process("very surprising.", at: 0.1, pending: first)?.phrase == "It was very very surprising." else {
+            throw FixtureFailure.deadline("a plausible spoken repetition was deleted")
+        }
+        let continued = assembler.process("After a pause.", at: 2, pending: "Prior segment")
+        guard continued?.phrase == "After a pause.", continued?.startsNew == true else {
+            throw FixtureFailure.deadline("a speech pause joined unrelated phrases")
+        }
+        guard CaptionTerminology.output("DHT и рост SHBG на 0,25 мг",
+                                        original: "DHT and SHBG rise at 0.25 mg") ==
+                  "дигидротестостерон и рост ГСПГ на 0,25 мг",
+              CaptionTerminology.output("Тестостерон не вырос на 25 мг", original: "Testosterone did not rise at 0.25 mg") ==
+                  "Оригинал: Testosterone did not rise at 0.25 mg",
+              CaptionTerminology.output("Концентрация 15 нг/дл", original: "Concentration 15 pg/mL") ==
+                  "Оригинал: Concentration 15 pg/mL",
+              CaptionTerminology.output("на 2,5 мг и 20 МЕ", original: "at 2.5mg and 20 IU") == "на 2,5 мг и 20 МЕ",
+              CaptionTerminology.output("изменилось с −2 до 1 200", original: "changed from -2 to 1200") ==
+                  "изменилось с −2 до 1 200",
+              CaptionTerminology.output("андрогенного рецептора и DHT2", original: "androgen receptor and DHT2") ==
+                  "андрогенного рецептора и DHT2" else {
+            throw FixtureFailure.deadline("glossary or numeric safety produced an unsafe result")
+        }
         let diagnostics = LocalCaptions()
         guard diagnostics.shortsCapture == .notConnected else {
             throw FixtureFailure.deadline("not-connected diagnostic missing")
