@@ -7,7 +7,7 @@ function fixture(layout = 'mobile-only') {
     const cowShorts = layout === 'cow-shorts';
     const shortFixture = layout.startsWith('shorts') || cowShorts;
     const mobileHost = layout === 'shorts-host', portalLayout = layout === 'shorts-portal';
-    let duplicatePortal = false, foreignPortal = false;
+    let duplicatePortal = false, foreignPortal = false, cssHidden = false;
     const ccUI = layout === 'shorts-cc' || layout === 'shorts-overflow';
     let ccEnabled = false, menuOpen = false, ccClicks = 0, overflowClicks = 0;
     let shortBActive = false, shortBCaption = 'A different voice', activeAppendCount = 0;
@@ -101,12 +101,17 @@ function fixture(layout = 'mobile-only') {
         createElement: () => ({style: {}, setAttribute(){},
             appendChild(n) { this.firstChild = n; }, remove() { overlay = null; }})
     };
+    if (layout === 'shorts-aria-hidden') {
+        // Video and CC presentation are omitted from AX, but still physically visible.
+        line.closest = q => q === '[aria-hidden="true"]' ? line : null;
+        video.closest = q => q === '[aria-hidden="true"]' ? video : null;
+    }
     const window = {innerHeight:800, innerWidth:400, webkit: {messageHandlers: {localRussianCue: {
         postMessage: m => messages.push(m)
     }}}};
     new Function('location','document','window','setInterval','getComputedStyle',
         'URLSearchParams','Date',source)(loc, doc, window, fn => timers.push(fn),
-        () => ({visibility: 'visible'}), URLSearchParams, {now: () => now});
+        e => ({visibility: e === line && cssHidden ? 'hidden' : 'visible'}), URLSearchParams, {now: () => now});
     const api = window.rtLocalRussian;
     return {
         events, loc, video, api, messages,
@@ -127,6 +132,7 @@ function fixture(layout = 'mobile-only') {
             shortCards[1].getAttribute = k => k === 'video-id' ? 'Gvhu1lX0UDw' : null;
             shortBActive = true;
         },
+        hideCaptionCSS(value) { cssHidden = value; },
         setCaption(value) { caption = value; },
         setHidden(value) { hidden = value; events.visibilitychange(); },
         advance(ms = 120) { now += ms; timers[0](); },
@@ -483,3 +489,36 @@ console.log('Translated overlay masks English DOM only while visible, with rever
     assert.equal(f.render(next), true, 'A different card explicitly bound to the same route can recover');
 }
 console.log('Mobile host outside reel cards, unique scoped portal, and explicitly bound remount passed');
+
+{
+    const f = fixture('shorts-aria-hidden');
+    f.api.setEnabled(true);
+    f.hideCaptionCSS(true);
+    f.advance();
+    assert.equal(f.lastCue(), undefined, 'CSS-hidden captions are not displayed');
+    const status = () => f.messages.filter(x => x.kind === 'shortStatus').at(-1);
+    assert.deepEqual(status(), {kind:'shortStatus',stage:'no-source',source:'none',matched:'no'});
+    f.hideCaptionCSS(false);
+    f.advance(240);
+    const cue = f.lastCue();
+    assert.equal(cue?.text, 'Hello there', 'ARIA-only hiding on painted active media/CC does not block capture');
+    assert.deepEqual(status(), {kind:'shortStatus',stage:'source',source:'player',matched:'no'});
+    assert.equal(f.render(cue),true);
+    f.api.restart();
+    f.advance();
+    assert.notEqual(f.lastCue().epoch,cue.epoch);
+    assert.equal(f.render(cue),false);
+    assert.ok(f.messages.filter(x => x.kind === 'shortStatus').every(m =>
+        Object.keys(m).sort().join(',') === 'kind,matched,source,stage'), 'Diagnostic does not carry media or caption text');
+}
+{
+    const f = fixture('shorts');
+    f.api.setEnabled(true);
+    f.setCaption('');
+    f.video.textTracks = [{mode:'showing',language:'',label:'English (automatic)',kind:'captions',
+        activeCues:[{text:'Active English track'}]}];
+    f.advance();
+    assert.equal(f.lastCue()?.text,'Active English track');
+    assert.equal(f.api.shortStatus().source,'textTrack');
+}
+console.log('Viewport-painted AX-hidden Shorts, non-sensitive diagnostic statuses and known English track labels passed');

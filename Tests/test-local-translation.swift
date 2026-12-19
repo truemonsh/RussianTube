@@ -14,6 +14,24 @@ struct TranslationLoopFixture {
     }
 
     @MainActor static func main() async throws {
+        let diagnostics = LocalCaptions()
+        guard diagnostics.shortsCapture == .notConnected else {
+            throw FixtureFailure.deadline("not-connected diagnostic missing")
+        }
+        diagnostics.receiveShortsCapture(stage: "source", source: "portal")
+        diagnostics.receiveShortsCapture(stage: "source", source: "unexpected private text")
+        guard diagnostics.shortsCapture == .portal else {
+            throw FixtureFailure.deadline("allowlisted capture source not retained")
+        }
+        diagnostics.restartManually()
+        guard diagnostics.shortsCapture == .notConnected else {
+            throw FixtureFailure.deadline("restart retained stale Shorts diagnostics")
+        }
+        diagnostics.receiveShortsCapture(stage: "no-player", source: "none")
+        diagnostics.clearForNavigation()
+        guard diagnostics.shortsCapture == .notConnected else {
+            throw FixtureFailure.deadline("navigation retained stale Shorts diagnostics")
+        }
         let state = LocalCaptions(phraseDelay: 0)
         let task = Task {
             await state.run(prepare: {}, translate: { text in

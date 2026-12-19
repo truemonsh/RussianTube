@@ -211,6 +211,12 @@ workflows:
                                       .font(.footnote)
                                       .foregroundStyle(.secondary)
                                       .accessibilityIdentifier("local-russian-status")
+                                  if watchURL?.path.hasPrefix("/shorts/") == true {
+                                      Text("Shorts: " + local.shortsCapture.rawValue)
+                                          .font(.footnote)
+                                          .foregroundStyle(.secondary)
+                                          .accessibilityIdentifier("shorts-capture-status")
+                                  }
                               }
                               Text("Если у ролика нет английских или русских субтитров, приложение не может их перевести.")
                                   .foregroundStyle(.secondary)
@@ -298,7 +304,11 @@ workflows:
                   var manualRestartInFlight: UUID?
 
                   func sync(_ view: WKWebView, force: Bool = false) {
-                      if force { lastFrameKey = nil; manualRestartInFlight = nil }
+                      if force {
+                          lastFrameKey = nil
+                          manualRestartInFlight = nil
+                          local?.clearShortsCapture()
+                      }
                       let value = enabled ? "true" : "false"
                       let manual = local?.manualRestartRevision ?? 0
                       if !enabled {
@@ -356,9 +366,17 @@ workflows:
                   func userContentController(_ controller: WKUserContentController,
                                              didReceive message: WKScriptMessage) {
                       guard enabled, message.name == "localRussianCue", message.frameInfo.isMainFrame,
-                            let url = message.webView?.url, YouTubeBrowser.canonicalWatchURL(url) != nil,
-                            let payload = message.body as? [String: String],
-                            let epoch = payload["epoch"] else { return }
+                            let url = message.webView?.url,
+                            let canonical = YouTubeBrowser.canonicalWatchURL(url),
+                            let payload = message.body as? [String: String] else { return }
+                      if payload["kind"] == "shortStatus" {
+                          guard canonical.path.hasPrefix("/shorts/"),
+                                let stage = payload["stage"], let source = payload["source"],
+                                let matched = payload["matched"], matched == "yes" || matched == "no" else { return }
+                          local?.receiveShortsCapture(stage: stage, source: source)
+                          return
+                      }
+                      guard let epoch = payload["epoch"] else { return }
                       if payload["kind"] == "reset" {
                           local?.invalidate(epoch: epoch)
                       } else if payload["kind"] == "cue", let rawSequence = payload["sequence"],
@@ -581,7 +599,11 @@ workflows:
                   let canonicalRoute = expectation(for: NSPredicate(format: "value == %@", expectedURL),
                                                    evaluatedWith: captionsButton)
                   wait(for: [canonicalRoute], timeout: 12)
+                  app.buttons["youtube-local-russian"].tap()
                   captionsButton.tap()
+                  let captureStatus = app.staticTexts["shorts-capture-status"]
+                  XCTAssertTrue(captureStatus.waitForExistence(timeout: 8))
+                  XCTAssertEqual(captureStatus.label, "Shorts: Ожидает ответа плеера")
                   let open = app.buttons["captions-open-video"]
                   XCTAssertTrue(open.waitForExistence(timeout: 8), "A recognized Short must be openable in the browser")
                   XCTAssertTrue(open.isHittable)

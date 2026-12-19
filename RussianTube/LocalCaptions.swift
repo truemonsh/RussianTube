@@ -28,6 +28,40 @@ final class LocalCaptions: ObservableObject {
         case bridgeError = "Не удалось передать перевод плееру"
     }
 
+    enum ShortsCapture: String {
+        case notConnected = "Ожидает ответа плеера"
+        case noPlayer = "Не найден активный плеер"
+        case playerBusy = "Плеер ещё не готов"
+        case awaitingRoute = "Ожидает подтверждения нового ролика"
+        case noSource = "Плеер найден, английский текст не обнаружен"
+        case player = "Английские субтитры найдены в плеере"
+        case card = "Английские субтитры найдены в карточке"
+        case portal = "Английские субтитры найдены в отдельном блоке"
+        case textTrack = "Английские субтитры найдены в дорожке"
+    }
+
+    @Published private(set) var shortsCapture: ShortsCapture = .notConnected
+
+    func clearShortsCapture() {
+        if shortsCapture != .notConnected { shortsCapture = .notConnected }
+    }
+
+    func receiveShortsCapture(stage: String, source: String) {
+        let next: ShortsCapture
+        switch (stage, source) {
+        case ("no-player", "none"): next = .noPlayer
+        case ("player-busy", "none"): next = .playerBusy
+        case ("awaiting-route", "none"): next = .awaitingRoute
+        case ("no-source", "none"): next = .noSource
+        case ("source", "player"): next = .player
+        case ("source", "card"): next = .card
+        case ("source", "portal"): next = .portal
+        case ("source", "textTrack"): next = .textTrack
+        default: return
+        }
+        if shortsCapture != next { shortsCapture = next }
+    }
+
     @Published private(set) var rendered: Frame?
     @Published private(set) var stage: Stage = .waiting
     @Published private(set) var failed = false
@@ -320,15 +354,18 @@ final class LocalCaptions: ObservableObject {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastManualRestart >= 0.8 else { return }
         lastManualRestart = now
+        clearShortsCapture()
         restartForVideo()
         manualRestartRevision += 1
     }
 
     @MainActor func clearForNavigation() {
+        clearShortsCapture()
         clearPlayback()
     }
 
     func reset() {
+        clearShortsCapture()
         stopEngine()
         clearPlayback()
         failed = false

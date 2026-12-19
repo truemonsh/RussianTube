@@ -73,7 +73,19 @@
     const shortsRoot = 'ytd-reel-video-renderer,ytd-reel-video-renderer-cow,ytm-reel-video-renderer,ytm-shorts-player-renderer,ytm-shorts-video-renderer';
     const shortsFeedHost = 'ytm-shorts-player,ytm-shorts,ytd-shorts';
     const shortsPlayerRoot = '#shorts-player,#movie_player,.html5-video-player,ytm-player';
-    let shortStatus = {stage:'route'};
+    let shortStatus = {stage:'route',source:'none',explicit:false};
+    let shortStatusKey = '', shortStatusAt = -Infinity;
+    const setShortStatus = (stage, source = 'none', explicit = false) => {
+        shortStatus = {stage,source,explicit};
+        const now = Date.now(), key = [watchID(),stage,source,explicit].join(':');
+        // One small allowlisted event on a stable change, with a slow heartbeat in case WKWebView
+        // updates its URL after a SPA swipe. Never put caption text, URL or media IDs on this event.
+        const same = key === shortStatusKey;
+        if (now-shortStatusAt < (same ? 1800 : 240)) return;
+        shortStatusKey = key;
+        shortStatusAt = now;
+        send({kind:'shortStatus',stage,source,matched:explicit?'yes':'no'});
+    };
     const routeCardID = card => card.getAttribute('video-id') || card.getAttribute('data-video-id') || '';
     const withinVideo = (node, video) => {
         if (!node.getBoundingClientRect || !video.getBoundingClientRect) return false;
@@ -86,14 +98,14 @@
     const portalLines = (root, mobile, video) => {
         const feed = mobile.closest(shortsFeedHost);
         if (!feed) return [];
-        const onScreen = [...feed.querySelectorAll('video')].filter(v => visible(v) && feedVisibility(v) > 0);
+        const onScreen = [...feed.querySelectorAll('video')].filter(v => painted(v) && feedVisibility(v) > 0);
         if (onScreen.length !== 1 || onScreen[0] !== video) return [];
         const windows = [...feed.querySelectorAll('.ytp-caption-window-container')].filter(node => {
             if (!visible(node) || root.contains(node) || mobile.contains?.(node)) return false;
             const owner = node.closest(shortsRoot);
             return !owner || owner === mobile;
         }).map(node => [...node.querySelectorAll('.ytp-caption-segment')]
-            .filter(line => visible(line) && withinVideo(line,video))).filter(lines => lines.length);
+            .filter(line => painted(line) && withinVideo(line,video))).filter(lines => lines.length);
         return windows.length === 1 ? windows[0] : [];
     };
     const feedVisibility = video => {
@@ -110,7 +122,9 @@
         if (isShorts()) {
             const makeShort = card => {
                 if (card.closest('[aria-hidden="true"]')) return [];
-                const video = [...card.querySelectorAll('video')].filter(visible)
+                // aria-hidden describes accessibility, not whether media paints. A player may
+                // hide its internal video/CC from AX and expose a separate accessible control.
+                const video = [...card.querySelectorAll('video')].filter(painted)
                     .sort((a,b) => feedVisibility(b) - feedVisibility(a))[0];
                 // A reel may contain multiple players. Resolve the root from the chosen video, not selector order.
                 const selectedRoot = video?.closest(shortsPlayerRoot);
@@ -129,7 +143,7 @@
             // Don't substitute an explicitly mismatched reel or search the document for nearby previews.
             for (const host of document.querySelectorAll(shortsFeedHost)) {
                 if (host.closest('[aria-hidden="true"]')) continue;
-                const visibleVideos = [...host.querySelectorAll('video')].filter(v => visible(v) && feedVisibility(v)>0);
+                const visibleVideos = [...host.querySelectorAll('video')].filter(v => painted(v) && feedVisibility(v)>0);
                 if (visibleVideos.length !== 1) continue;
                 const video = visibleVideos[0], owner = video.closest(shortsRoot);
                 if (owner && routeCardID(owner) && routeCardID(owner) !== watchID()) continue;
@@ -148,19 +162,24 @@
     const adPlaying = root => root?.classList.contains('ad-showing') ||
         root?.classList.contains('ad-interrupting');
     const capture = player => {
-        let lines = [...player.root.querySelectorAll('.ytp-caption-segment')].filter(isShorts() ? visible : painted);
+        let lines = [...player.root.querySelectorAll('.ytp-caption-segment')].filter(painted);
         let source = 'player';
         if (!lines.length && isShorts() && player.mobile !== player.root) {
             lines = [...player.mobile.querySelectorAll('.ytp-caption-segment')].filter(line =>
-                visible(line) && (!line.getBoundingClientRect || withinVideo(line,player.video)));
+                painted(line) && (!line.getBoundingClientRect || withinVideo(line,player.video)));
             source = 'card';
         }
         if (!lines.length && isShorts()) {
             lines = portalLines(player.root,player.mobile,player.video);
             source = 'portal';
         }
-        const renderedTrack = [...(player.video.textTracks || [])].find(track =>
-            track.mode === 'showing' && /^en(?:-|$)/i.test(track.language || ''));
+        const renderedTrack = [...(player.video.textTracks || [])].find(track => {
+            if (track.mode !== 'showing') return false;
+            const lang = track.language || '';
+            return /^en(?:-|$)/i.test(lang) || (isShorts() && !lang &&
+                /^(?:English|Английский|Angielski)(?:[\s(]|$)/i.test(track.label || '') &&
+                ['subtitles','captions'].includes(track.kind));
+        });
         const domText = normalize(lines.map(label).join(' '));
         const visibleText = domText ||
             [...(renderedTrack?.activeCues || [])].map(cue => (cue.text || '').replace(/<[^>]*>/g, '')).join(' ');
@@ -181,13 +200,14 @@
         }
         const id = watchID();
         if (!enabled || !id || document.hidden) { if (scope) reset(); return; }
-        const candidates = players().filter(({root, video}) => !video.seeking && !video.ended && !adPlaying(root));
+        const foundPlayers = players();
+        const candidates = foundPlayers.filter(({root, video}) => !video.seeking && !video.ended && !adPlaying(root));
         const matched = candidates.map(player => ({player, ...capture(player)}));
         // Prefer the root that actually contains the visible source captions.
         const chosen = matched.find(x => x.text) ||
             matched.find(x => x.player.root === scope?.root) || matched[0];
         if (!chosen) {
-            if (isShorts()) shortStatus = {stage:'no-player'};
+            if (isShorts()) setShortStatus(foundPlayers.length ? 'player-busy' : 'no-player');
             if (scope && (scope.id !== id || scope.video.seeking || scope.video.ended || adPlaying(scope.root))) reset();
             updateMask();
             return; // Brief DOM/layout gaps are not a playback boundary.
@@ -199,11 +219,11 @@
             if (old?.id === id && (old.card !== mobile || old.video !== video) &&
                 explicit !== id && old.video !== video && !(media && old.media === media && old.video.isConnected === false)) {
                 if (scope) reset();
-                shortStatus = {stage:'awaiting-route'};
+                setShortStatus('awaiting-route');
                 return; // A feed swipe can switch the player before the URL changes.
             }
             lastShortCard = {id, card: mobile, video, media};
-            shortStatus = {stage:text ? 'source' : 'no-source',source,explicit:explicit===id};
+            setShortStatus(text ? 'source' : 'no-source',source,explicit===id);
         } else {
             lastShortCard = null;
         }
@@ -236,7 +256,7 @@
         restart() {
             if (!enabled) return false;
             reset();
-            if (isShorts()) { finish(job); job = null; }
+            if (isShorts()) { finish(job); job = null; shortStatusAt = -Infinity; }
             sync();
             if (isShorts()) tick();
             return true;
@@ -246,6 +266,7 @@
             enabled = value;
             previousSource = null;
             lastShortCard = null;
+            shortStatusAt = -Infinity;
             reset();
             if (job) finish(job);
             job = null;
