@@ -1,4 +1,4 @@
-name: RussianTube mobile Shorts QA
+name: RussianTube Shorts capture diagnostics QA
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git hash-object --no-filters codemagic.yaml)" = 838280764a680010f146781c5924fb0356f5bbd1
+          test "$(git hash-object --no-filters codemagic.yaml)" = 5fe8daadd17419fca14ce5bd0239e6ae903e94e4
           test -f RussianTube/LocalCaptions.swift
           test -f RussianTube/LocalRussianCaptions.js
           git rev-parse HEAD
